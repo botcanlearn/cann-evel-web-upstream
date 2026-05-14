@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}提交评测 — cann-bench eval{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>提交算子代码评测</h2>
+    <p class="hint">
+        上传一个 .tar.gz / .zip, 内含一个或多个 <code>csrc/ops/&lt;op&gt;/</code> 目录,
+        每个 op 目录下要有 <code>op_kernel/</code> + <code>op_plugin/</code> + <code>CMakeLists.txt</code>
+    </p>
+    <form action="/upload" method="post" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".tar,.tar.gz,.tgz,.zip" required>
+        <button type="submit">提交</button>
+    </form>
+    <details class="hint" style="margin-top: 1em">
+        <summary>提交格式示例</summary>
+<pre>
+my_submission.tar.gz
+└── csrc/
+    └── ops/
+        ├── sigmoid/
+        │   ├── op_kernel/
+        │   │   ├── sigmoid_kernel.cpp
+        │   │   └── sigmoid_launch.h
+        │   ├── op_plugin/
+        │   │   └── sigmoid_plugin.cpp
+        │   └── CMakeLists.txt
+        └── rms_norm/
+            └── ... (同上)
+</pre>
+    </details>
+</section>
+{% endblock %}

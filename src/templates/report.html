@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}报告 {{ job_id }} — cann-bench eval{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>评测报告 <code>{{ job_id }}</code></h2>
+    <div class="summary">
+        <span class="badge ok">通过 {{ passed_n }}</span>
+        <span class="badge fail">失败 {{ failed_n }}</span>
+        {% if aborted_n %}
+        <span class="badge warn">中断 {{ aborted_n }}</span>
+        {% endif %}
+        <span class="total">总计 {{ total_n }} 个算子</span>
+    </div>
+    <p class="hint">摘要: {{ summary }}</p>
+</section>
+
+{% if crash_excerpt %}
+<section class="card">
+    <h3>⚠️ 评测过程中出现异常</h3>
+    <p class="hint">stdout 末 30 行, 完整日志见下方下载链接</p>
+    <pre class="excerpt">{{ crash_excerpt }}</pre>
+</section>
+{% endif %}
+
+<section>
+    <h3>算子明细</h3>
+    {% for op in ops %}
+    <details class="op {{ op.css }}" {% if op.verdict != 'passed' %}open{% endif %}>
+        <summary>
+            <span class="badge {{ op.css }}">{{ op.badge }}</span>
+            <code>{{ op.op }}</code>
+            <span class="verdict">{{ op.verdict_label }}</span>
+            <span class="op-summary">{{ op.summary }}</span>
+        </summary>
+        <div class="op-body">
+            {% if op.context %}
+            <p class="hint">错位附近源码 (>> 标行为出错位置, _quarantine 拷贝):</p>
+            <pre class="excerpt">{{ op.context }}</pre>
+            {% endif %}
+            {% if op.case_total %}
+            <p class="hint">case 通过率: {{ op.case_pass }}/{{ op.case_total }}</p>
+            {% endif %}
+            {% if op.raw %}
+            <details class="hint">
+                <summary>原始 eval 记录 (json)</summary>
+                <pre class="excerpt">{{ op.raw }}</pre>
+            </details>
+            {% endif %}
+        </div>
+    </details>
+    {% endfor %}
+</section>
+
+<section class="card">
+    <h3>下载</h3>
+    <ul class="downloads">
+        {% for d in downloads %}
+        <li><a href="{{ d.url }}">{{ d.label }}</a> <small>({{ d.size_kb }} KB)</small></li>
+        {% endfor %}
+        {% if eval_json_url %}
+        <li><a href="{{ eval_json_url }}">完整 eval json</a></li>
+        {% endif %}
+    </ul>
+</section>
+
+<p><a href="/jobs">← 历史列表</a></p>
+{% endblock %}

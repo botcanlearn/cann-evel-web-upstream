@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Job {{ job.id }} — cann-bench eval{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>Job <code>{{ job.id }}</code></h2>
+    <table class="meta">
+        <tr><th>状态</th><td><span id="status" class="status status-{{ job.status }}">{{ job.status }}</span></td></tr>
+        <tr><th>提交时间</th><td>{{ job.created_at }}</td></tr>
+        <tr><th>算子数</th><td>{{ job.ops_count }}</td></tr>
+        <tr><th>摘要</th><td id="summary">{{ job.summary or "—" }}</td></tr>
+    </table>
+    <p id="poll-msg" class="hint">页面每 3 秒自动刷新, 完成后自动跳转报告页…</p>
+    <p><a href="/jobs">← 历史列表</a></p>
+</section>
+
+<script>
+(function() {
+    const jobId = "{{ job.id }}";
+    function tick() {
+        fetch("/api/jobs/" + jobId).then(r => r.json()).then(j => {
+            document.getElementById("status").textContent = j.status;
+            document.getElementById("status").className = "status status-" + j.status;
+            document.getElementById("summary").textContent = j.summary || "—";
+            if (j.status === "done") {
+                window.location.href = "/report/" + jobId;
+            } else if (j.status === "failed") {
+                document.getElementById("poll-msg").innerHTML =
+                    "评测失败。<a href='/report/" + jobId + "'>查看错误详情</a>";
+            } else {
+                setTimeout(tick, 3000);
+            }
+        }).catch(e => { setTimeout(tick, 3000); });
+    }
+    if ("{{ job.status }}" !== "done") setTimeout(tick, 2000);
+})();
+</script>
+{% endblock %}

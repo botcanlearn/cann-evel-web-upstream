@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime data (mounted volume in production, gitignored locally for dev)
+data/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+
+# Build
+build/
+dist/

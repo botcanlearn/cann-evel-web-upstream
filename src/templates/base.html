@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="utf-8">
+    <title>{% block title %}cann-bench eval{% endblock %}</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <h1><a href="/">cann-bench eval</a></h1>
+        <nav>
+            <a href="/">提交</a>
+            <a href="/jobs">历史</a>
+        </nav>
+    </header>
+    <main>
+        {% block content %}{% endblock %}
+    </main>
+    <footer>
+        <small>用户只需上传 csrc/ops/&lt;op&gt;/ 的 tar/zip, 评测 + 报告自动完成</small>
+    </footer>
+</body>
+</html>
