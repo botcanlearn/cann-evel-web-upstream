@@ -26,30 +26,27 @@ log = logging.getLogger("cann_eval_web.worker")
 def _process_job(job: dict) -> None:
     job_id = job["id"]
     job_dir = DATA_ROOT / "jobs" / job_id
-    archive = job_dir / "artifacts"
     log.info(f"[{job_id}] starting eval")
 
-    # Find upload file (we save it as upload.tar.gz / .zip / .tgz at upload time)
-    upload = None
-    for ext in (".tar.gz", ".tgz", ".tar", ".zip"):
-        p = job_dir / f"upload{ext}"
-        if p.is_file():
-            upload = p
-            break
-    if upload is None:
-        msg = "upload file not found in job dir"
+    uploads_dir = job_dir / "uploads"
+    if not uploads_dir.is_dir() or not list(uploads_dir.glob("*.txt")):
+        msg = "no .txt files in uploads/ dir"
         log.error(f"[{job_id}] {msg}")
         db.update_status(job_id, "failed", msg)
         return
 
     try:
         result = eval_runner.evaluate_submission(
-            upload_path=upload,
             job_id=job_id,
+            device_id=int(job.get("device_id") or 0),
             case_id=1,
             timeout=JOB_TIMEOUT_SEC,
         )
         report_render.save_result_json(job_dir, result)
+        # pack 全套 (uploads + eval_stdout + result + artifacts/) 进 artifacts.tar.gz
+        # 必须在 save_result_json 之后, 否则 result.json 还没写入
+        eval_runner.pack_artifacts(job_dir)
+        db.update_progress(job_id, phase="done")
         db.update_status(job_id, "done", result.get("summary", ""))
         log.info(f"[{job_id}] done — {result.get('summary', '(no summary)')}")
     except Exception as e:
@@ -62,6 +59,7 @@ def _process_job(job: dict) -> None:
             "eval": {"exit_code": -1, "stdout": "", "stderr": tb, "timed_out": False},
             "_worker_exception": str(e),
         })
+        db.update_progress(job_id, phase="failed")
         db.update_status(job_id, "failed", f"worker exception: {type(e).__name__}")
 
 

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}Agent API 服务 — kernel evaluation{% endblock %}
+{% block content %}
+
+<section class="card agent-banner">
+    <h2>🤖 Agent 服务 — 这里不接受网页上传</h2>
+    <p class="hint">
+        本服务 (<code>{{ self_url }}</code>) 是 <strong>程序专用</strong>, agent 通过 JSON API 异步提交.
+        网页只用来 <a href="/jobs">看历史</a> + 看报告 + 调试.
+    </p>
+    {% if peer_url %}<p class="hint">如果你是<strong>团队成员手动提交</strong>, 请走另一服务: <a href="{{ peer_url }}" target="_blank"><code>{{ peer_url }}</code></a></p>{% endif %}
+</section>
+
+<section class="card">
+    <h3>API 用法 (agent 程序集成)</h3>
+    <p class="hint">
+        基址: <code>{{ self_url }}</code> · agent 启动时先 <code>curl {{ self_url }}/api/v1/help</code> 拿完整文档
+    </p>
+
+    <h4>1. 提交一个算子</h4>
+<pre>
+curl -s -X POST {{ self_url }}/api/v1/submit \
+    -F "files=@/path/to/op_name.txt" \
+    -F "device_id=3" \
+    -F "alias=agent-zky-rms_norm-round3"
+
+# 响应 (HTTP 202):
+# {
+#   "job_id": "abc123def456",
+#   "status_url": "/api/v1/jobs/abc123def456",
+#   "result_url": "/api/v1/jobs/abc123def456/result",
+#   "report_url": "/report/abc123def456",
+#   "ops": ["op_name"],
+#   "device_id": 3,
+#   "alias": "..."
+# }
+</pre>
+
+    <h4>2. 轮询 job 状态</h4>
+<pre>
+curl -s {{ self_url }}/api/v1/jobs/abc123def456
+
+# {
+#   "id": "abc123def456",
+#   "status": "running",          # queued / running / done / failed
+#   "phase": "compiling",         # queued / anti_hack / compiling / collecting / done
+#   "anti_hack_pass": 1, "anti_hack_fail": 0,
+#   "compile_done": 0, "compile_total": 1,
+#   "alias": "...", "device_id": 3,
+#   ...
+# }
+
+# 直到 status in {done, failed} 后 GET result_url 拿完整结果.
+</pre>
+
+    <h4>3. 取完整结果 (status=done 后)</h4>
+<pre>
+curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
+
+# {
+#   "job": { ... 同 status 接口 ... },
+#   "result": {
+#     "ops": [{
+#       "op": "op_name",
+#       "verdict": "passed | compile_fail | accuracy_fail | anti_hack_fail | eval_aborted",
+#       "summary": "...",
+#       "violations": [...],   # AKB anti_hack 给的违规列表
+#       "raw": {
+#         "compiled": ..., "correctness": ...,
+#         "compile_info": "...",     # 编译失败时含 cpp:行号:列号: error 文本
+#         "correctness_info": "...", # 精度失败时含错位
+#         "performance": ..., "hardware": "..."
+#       }
+#     }],
+#     "summary": "X/Y ops passed",
+#     "backend": "mkb | cann_bench"
+#   }
+# }
+</pre>
+</section>
+
+<section class="card">
+    <h3>Agent 多轮迭代流程</h3>
+    <p class="hint">
+        典型 agent 一轮:
+    </p>
+    <ol class="hint">
+        <li>LLM 生成算子 .txt (含 6 字符串 / 4 字符串)</li>
+        <li>POST /api/v1/submit → 拿 job_id</li>
+        <li>每隔 5-10 秒 GET /api/v1/jobs/&lt;id&gt; 直到 status in {done, failed}</li>
+        <li>GET /api/v1/jobs/&lt;id&gt;/result → 解析 verdict / violations / raw.compile_info / correctness_info</li>
+        <li>把失败原因 (尤其 compile error 的 .cpp 行号 + msg) 喂给 prompt 生成下一轮</li>
+        <li>用 alias 标 round 号 (如 <code>my_agent-rms_norm-r3</code>) 方便历史页追溯</li>
+    </ol>
+    <p class="hint">
+        每轮一个独立 job, 队列按 FIFO 串行. 同一 op 多轮版本之间无耦合, 调试时去 <a href="/jobs">/jobs 历史</a> 翻 alias 找到所有 round.
+    </p>
+</section>
+
+{% endblock %}

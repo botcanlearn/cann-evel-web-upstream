@@ -48,3 +48,42 @@ table.meta th { width: 8em; color: #6b7280; font-weight: normal; }
 
 .downloads { list-style: none; padding: 0; }
 .downloads li { padding: 0.3em 0; }
+
+ul.violations { list-style: none; padding-left: 0; margin: 0.4em 0; }
+ul.violations li { padding: 0.3em 0.6em; border-left: 3px solid #e5e7eb; margin: 0.2em 0; background: #f9fafb; border-radius: 0 3px 3px 0; }
+ul.violations li.violation-error { border-left-color: #dc2626; }
+ul.violations li.violation-warn  { border-left-color: #d97706; }
+ul.violations li code { font-size: 0.8em; color: #6b7280; margin: 0 0.4em; }
+
+.badge.backend-cb  { background: #dbeafe; color: #1e40af; }
+.badge.backend-mkb { background: #ede9fe; color: #6b21a8; }
+.badge.backend-unk { background: #f3f4f6; color: #6b7280; }
+
+.form-row { margin: 0.6em 0; display: flex; align-items: center; gap: 0.6em; flex-wrap: wrap; }
+.form-row label { min-width: 6em; color: #374151; }
+
+.progress-bar { width: 100%; background: #e5e7eb; border-radius: 4px; overflow: hidden; height: 20px; }
+.progress-bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6 0%, #2563eb 100%); color: white; text-align: center; line-height: 20px; font-size: 0.8em; transition: width 0.4s ease; min-width: 2em; }
+
+.downloads li.primary { background: #eff6ff; padding: 0.6em 1em; border-radius: 4px; border-left: 3px solid #2563eb; margin-bottom: 0.6em; }
+.downloads li.primary a { font-weight: 600; color: #1e40af; }
+
+/* === SERVICE_ROLE 区分: agent 服务用紫色重点色, 跟 human (蓝色) 区分 === */
+.role-badge { display: inline-block; padding: 0.1em 0.6em; border-radius: 3px; margin-left: 0.5em; font-size: 0.65em; vertical-align: middle; font-weight: normal; }
+.role-badge-human { background: #dbeafe; color: #1e40af; }
+.role-badge-agent { background: #ede9fe; color: #6b21a8; }
+
+body.role-agent header { background: #4c1d95; }
+body.role-agent button { background: #7c3aed; }
+body.role-agent button:hover { background: #6d28d9; }
+body.role-agent .downloads li.primary { background: #f5f3ff; border-left-color: #7c3aed; }
+body.role-agent .downloads li.primary a { color: #6b21a8; }
+
+.agent-banner { border-left: 4px solid #7c3aed; background: #faf5ff; }
+.agent-banner h2 { color: #6b21a8; }
+
+/* === Agent 历史页 (v9) === */
+.version-tag { display: inline-block; padding: 0.1em 0.5em; background: #ede9fe; color: #6b21a8; border-radius: 3px; font-family: monospace; font-size: 0.85em; font-weight: 600; }
+table.jobs-agent th { font-size: 0.85em; }
+table.jobs-agent td { font-size: 0.9em; vertical-align: middle; }
+table.jobs-agent .badge { font-size: 0.9em; padding: 0.05em 0.5em; }

@@ -8,15 +8,17 @@
     {% else %}
     <table class="jobs">
         <thead>
-            <tr><th>Job ID</th><th>提交时间</th><th>状态</th><th>算子数</th><th>摘要</th><th></th></tr>
+            <tr><th>别名</th><th>Job ID</th><th>提交时间</th><th>状态</th><th>算子数</th><th>NPU 板</th><th>摘要</th><th></th></tr>
         </thead>
         <tbody>
             {% for j in jobs %}
             <tr>
+                <td>{% if j.alias %}<strong>{{ j.alias }}</strong>{% else %}<span class="hint">—</span>{% endif %}</td>
                 <td><code>{{ j.id }}</code></td>
                 <td>{{ j.created_at }}</td>
                 <td><span class="status status-{{ j.status }}">{{ j.status }}</span></td>
                 <td>{{ j.ops_count }}</td>
+                <td>{{ j.device_id if j.device_id is not none else "—" }}</td>
                 <td>{{ j.summary or "—" }}</td>
                 <td>
                     {% if j.status == 'done' %}

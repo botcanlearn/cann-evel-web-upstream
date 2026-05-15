@@ -1,32 +1,132 @@
 {% extends "base.html" %}
-{% block title %}提交评测 — cann-bench eval{% endblock %}
+{% block title %}提交评测 — kernel evaluation{% endblock %}
 {% block content %}
 <section class="card">
     <h2>提交算子代码评测</h2>
     <p class="hint">
-        上传一个 .tar.gz / .zip, 内含一个或多个 <code>csrc/ops/&lt;op&gt;/</code> 目录,
-        每个 op 目录下要有 <code>op_kernel/</code> + <code>op_plugin/</code> + <code>CMakeLists.txt</code>
+        上传一个或多个 <code>&lt;算子名&gt;.txt</code> 文件 — 系统**自动识别**格式 (MultiKernelBench 6 字符串 / CANN-Bench 4 字符串), 路由到对应后端编译评测.
+    </p>
+    <p class="hint">
+        <strong>文件名(去掉 <code>.txt</code> 后缀)就是算子名</strong>, 例如 <code>sigmoid.txt</code> → 算子 <code>sigmoid</code>. 算子名要求小写字母 / 数字 / 下划线, 首字符是字母.
     </p>
     <form action="/upload" method="post" enctype="multipart/form-data">
-        <input type="file" name="file" accept=".tar,.tar.gz,.tgz,.zip" required>
-        <button type="submit">提交</button>
+        <div class="form-row">
+            <label>算子 .txt 文件:</label>
+            <input type="file" name="files" accept=".txt" multiple required>
+        </div>
+        <div class="form-row">
+            <label>NPU 板号:</label>
+            <input type="number" name="device_id" min="0" max="15"
+                   value="{{ default_device_id }}" required style="width: 5em">
+            <small class="hint">0-15, 默认 {{ default_device_id }}</small>
+        </div>
+        <div class="form-row">
+            <label>任务别名:</label>
+            <input type="text" name="alias" maxlength="80" placeholder="可选, 例如: 张三-第三轮rms_norm 或 团队A-prompt-v3"
+                   style="width: 24em">
+            <small class="hint">用于在历史里区分自己和别人的提交; 不填默认空</small>
+        </div>
+        <div class="form-row">
+            <button type="submit">提交</button>
+        </div>
     </form>
+    <p class="hint" style="margin-top: 0.6em">
+        ✅ 一次可选多个 .txt 同时上传 (后台串行编译评测, 出一份聚合报告). 但**同一次提交不能混格式** (要么全 MKB 要么全 CANN-Bench).
+    </p>
+
     <details class="hint" style="margin-top: 1em">
-        <summary>提交格式示例</summary>
+        <summary>两种 .txt 格式说明</summary>
+<p><strong>MultiKernelBench (6 字符串):</strong> 适合 fuse 算子, 含 PyTorch 侧 ModelNew + AscendC kernel</p>
 <pre>
-my_submission.tar.gz
-└── csrc/
-    └── ops/
-        ├── sigmoid/
-        │   ├── op_kernel/
-        │   │   ├── sigmoid_kernel.cpp
-        │   │   └── sigmoid_launch.h
-        │   ├── op_plugin/
-        │   │   └── sigmoid_plugin.cpp
-        │   └── CMakeLists.txt
-        └── rms_norm/
-            └── ... (同上)
+project_json_src = '''[ {"op": "...", "input_desc": [...], "output_desc": [...]} ]'''
+
+host_tiling_src = """
+#include "register/tilingdata_base.h"
+namespace optiling { BEGIN_TILING_DATA_DEF(...) ... END_TILING_DATA_DEF(...) }
+"""
+
+host_operator_src = """..."""    // op host: InferShape, Tiling
+kernel_src = """..."""           // AscendC kernel
+python_bind_src = """..."""      // pybind 把 .so 暴露给 Python
+model_src = """                  // ModelNew(nn.Module): __init__ 持 weight, forward 调 custom_ops_lib
+class ModelNew(nn.Module): ...
+"""
 </pre>
+<p><strong>CANN-Bench (4 字符串):</strong> 单算子 (sigmoid / matmul / softmax 等), 走 cann-bench 评测器</p>
+<pre>
+kernel_src = '''#include "kernel_operator.h"
+template &lt;typename T&gt; __global__ __aicore__ void sigmoid_kernel(...) { ... }
+extern "C" { void launch_sigmoid_kernel_float(...) { ... } }
+'''
+
+launch_h_src = '''#ifndef SIGMOID_LAUNCH_H
+#define SIGMOID_LAUNCH_H
+extern "C" { void launch_sigmoid_kernel_float(...); }
+#endif
+'''
+
+plugin_src = '''#include &lt;torch/library.h&gt;
+TORCH_LIBRARY_IMPL(cann_bench, Meta, m)        { m.impl("sigmoid", sigmoid_meta); }
+TORCH_LIBRARY_IMPL(cann_bench, PrivateUse1, m) { m.impl("sigmoid", sigmoid_npu); }
+'''
+
+cmake_src = '''register_direct_launch_op(... "--npu-arch=dav-2201")'''
+</pre>
+    </details>
+
+    <details class="hint" style="margin-top: 1em">
+        <summary>程序调用 API (agent 多轮迭代用)</summary>
+<p>除了网页表单, agent 程序可走 JSON API 异步提交. 通过 SSH 隧道转发本机端口后:</p>
+<pre>
+# 1. 提交一个 .txt, 拿到 job_id
+curl -s -X POST {{ self_url }}/api/v1/submit \
+    -F "files=@/path/to/rms_norm.txt" \
+    -F "device_id=2" \
+    -F "alias=agent-zky-rms-norm-round3"
+# {
+#   "job_id": "abc123def456",
+#   "status_url": "/api/v1/jobs/abc123def456",
+#   "result_url": "/api/v1/jobs/abc123def456/result",
+#   ...
+# }
+
+# 2. 轮询状态
+curl -s {{ self_url }}/api/v1/jobs/abc123def456
+# {
+#   "status": "running",
+#   "phase": "compiling",
+#   "anti_hack_pass": 1, "anti_hack_fail": 0,
+#   "compile_done": 0, "compile_total": 1,
+#   ...
+# }
+
+# 3. status=done 后拿完整结果
+curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
+# {
+#   "job": { ... },
+#   "result": {
+#     "ops": [{
+#       "op": "rms_norm",
+#       "verdict": "passed" | "compile_fail" | "accuracy_fail" | "anti_hack_fail" | "eval_aborted",
+#       "summary": "...",
+#       "violations": [...],
+#       "raw": { compiled, correctness, performance, ... }
+#     }],
+#     "summary": "..."
+#   }
+# }
+</pre>
+<p>Agent 多轮迭代流程: 生成 → submit → 轮询直至 done → 解析 verdict / violations / compile_info → 喂给下一轮 prompt → 再生成. 每轮一个独立 job, 用 alias 字段标 round 号方便历史追溯.</p>
+    </details>
+
+    <details class="hint" style="margin-top: 1em">
+        <summary>提交后会经过哪些阶段</summary>
+<ol>
+    <li><strong>Anti-hack 校验</strong>(秒级): 静态扫每个 .txt, 命中违规 (例如 plugin 写了 m.def, 或 ModelNew forward 里调 PyTorch 高阶算子) 的算子直接标 fail, 不进编译</li>
+    <li><strong>批量编译</strong>(分钟级): 通过校验的算子组装到对应仓的 build 工程, bisheng + g++ 编译; 失败的标 compile_fail, 不阻塞其它算子</li>
+    <li><strong>NPU 评测</strong>(几分钟): 对编译过的算子上指定板号跑精度评测</li>
+    <li><strong>报告聚合</strong>: 每个算子一行 verdict (passed / accuracy_fail / compile_fail / anti_hack_fail) + 失败时错位 ±5 行源码 + 下载链接</li>
+</ol>
     </details>
 </section>
 {% endblock %}

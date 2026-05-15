@@ -1,21 +1,16 @@
-"""Local-execution version of the cann-bench eval pipeline.
+"""Multi-backend eval runner.
 
-End-to-end flow for one job (called by worker.py):
-    1. Untar the user upload to data/jobs/<id>/extracted/
-    2. Validate it has csrc/ops/<op>/{op_kernel, op_plugin, CMakeLists.txt}
-    3. Reset the cann-bench example workspace (rm non-baseline ops + build artifacts)
-    4. Lay down user ops into examples/direct_launch_example/csrc/ops/
-    5. Run scripts/run_evaluation.sh with --no-perf --case-id 1 (configurable)
-    6. Collect: reports/eval_*.{md,json}, _compile_logs/, _quarantine/
-    7. Archive collected artifacts under data/jobs/<id>/artifacts/
-    8. Return a per-op verdict dict for report rendering
+Each upload is a .txt file. Format auto-detected by anti_hack.parse_txt:
+  - cann-bench (4 strings: kernel_src, launch_h_src, plugin_src, cmake_src)
+  - mkb        (6 strings: project_json_src, host_tiling_src, host_operator_src,
+                kernel_src, python_bind_src, model_src)
 
-Design choices:
-- Single shared workspace (we serialize jobs through one worker, no race)
-- After eval, restore workspace (delete user ops, restore build dirs)
-- Per-op verdicts derived from: (a) presence in csrc/ops/ vs _quarantine/ for compile,
-  (b) eval_*.json for accuracy. If eval crashed before generating json, all
-  compiled-pass ops show up as "eval_aborted" with the crash reason attached.
+A job is enforced single-format at upload time (app.py). Worker calls
+evaluate_submission(job_id) which dispatches to:
+  - _eval_cann_bench: assemble csrc/ops/<op>/, build wheel, run_evaluation.sh
+  - _eval_mkb:        drop into MKB output/.../<op>.txt, bash run_cc_static.sh
+
+Op name = .txt filename stem (sigmoid.txt → sigmoid).
 """
 from __future__ import annotations
 
@@ -25,58 +20,111 @@ import re
 import shutil
 import subprocess
 import tarfile
-import zipfile
+import threading
+import time
+from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+from . import anti_hack
+from . import db
+
+# ---------------- env ---------------- #
 
 CANN_BENCH_REPO = Path(os.environ.get("CANN_BENCH_REPO", "/cann-bench"))
+# AKB = AscendCKernelBench (= MultiKernelBench 改名). 兼容老 env MKB_REPO.
+AKB_REPO = Path(os.environ.get("AKB_REPO") or os.environ.get("MKB_REPO") or "/AscendCKernelBench")
+MKB_REPO = AKB_REPO  # alias, 老代码引用兼容
+# AKB python (跑 check_hack.py 要 torch). 默认假定容器内 python3 含 torch.
+AKB_PYTHON = os.environ.get("AKB_PYTHON", "python3")
 DATA_ROOT = Path(os.environ.get("CANN_EVAL_DATA", "/app/data"))
-CANN_SET_ENV = os.environ.get("CANN_SET_ENV", "/home/developer/Ascend/cann/set_env.sh")
+CANN_SET_ENV = os.environ.get("CANN_SET_ENV", "/usr/local/Ascend/ascend-toolkit/set_env.sh")
+# 默认板号 (env), 上传时 form 字段会覆盖, 所以 env 只是 fallback
+EVAL_NPU_DEVICE_ID_DEFAULT = int(os.environ.get("EVAL_NPU_DEVICE_ID", "0"))
+
 EXAMPLE_DIR = CANN_BENCH_REPO / "examples" / "direct_launch_example"
-BASELINE_OPS = {"add", "sqrt"}  # 不要碰 example 自带的算子
+BASELINE_OPS = {"add", "sqrt"}
+
+# MKB layout
+MKB_LANG = "ascendc"
+MKB_STRATEGY = "add_shot"
+MKB_TEMPERATURE = "0.0"
+MKB_TOP_P = "1.0"
+MKB_MODEL_NAME = "claude-code-static"   # 与 run_cc_static.sh 写死的一致
+MKB_RUN = "run0"
 
 
-def extract_upload(upload_path: Path, dest: Path) -> None:
-    """Untar/unzip user upload. Raises if neither tar nor zip."""
-    dest.mkdir(parents=True, exist_ok=True)
-    name = upload_path.name.lower()
-    if name.endswith((".tar.gz", ".tgz", ".tar")):
-        with tarfile.open(upload_path) as t:
-            t.extractall(dest)
-    elif name.endswith(".zip"):
-        with zipfile.ZipFile(upload_path) as z:
-            z.extractall(dest)
-    else:
-        raise ValueError(f"Unsupported upload format: {name}")
+# ---------------- shared helpers ---------------- #
+
+def collect_artifacts_cb(job_archive_dir: Path) -> None:
+    """Copy cann-bench reports + compile logs + quarantine source into job archive."""
+    job_archive_dir.mkdir(parents=True, exist_ok=True)
+    src_to_dst = [
+        (CANN_BENCH_REPO / "reports", job_archive_dir / "reports"),
+        (EXAMPLE_DIR / "_compile_logs", job_archive_dir / "_compile_logs"),
+        (EXAMPLE_DIR / "_quarantine", job_archive_dir / "_quarantine"),
+        (EXAMPLE_DIR / "csrc" / "ops", job_archive_dir / "csrc_ops"),
+    ]
+    for src, dst in src_to_dst:
+        if not src.exists():
+            continue
+        if dst.exists():
+            shutil.rmtree(dst)
+        ignore = shutil.ignore_patterns("*prof_data*", "*.cpp.o", "CMakeFiles")
+        shutil.copytree(src, dst, ignore=ignore)
 
 
-def discover_ops(extracted: Path) -> List[str]:
-    """Find user op directories within the extraction.
+def collect_artifacts_mkb(job_archive_dir: Path, mkb_out_dir: Path) -> None:
+    """Copy MKB run0/ (含 .txt + result_*.json + 编译产物若有) + ascend_op_projects 摘要."""
+    job_archive_dir.mkdir(parents=True, exist_ok=True)
+    if mkb_out_dir.is_dir():
+        dst = job_archive_dir / "mkb_run"
+        if dst.exists():
+            shutil.rmtree(dst)
+        # 排掉 build_out + cpp.o (大头) 但保留 result.json + .txt
+        ignore = shutil.ignore_patterns("build_out", "*.o", "*.so", "*.dll", "CMakeFiles")
+        shutil.copytree(mkb_out_dir, dst, ignore=ignore)
 
-    Looks for any directory matching csrc/ops/<op>/op_kernel/. Returns op names
-    sorted. The user can submit either a flat csrc/ops/<op>/ tree OR a wrapping
-    dir; we recurse to find the structure.
+
+def pack_artifacts(job_dir: Path) -> Optional[Path]:
+    """Pack the full diagnostic bundle into job_dir/artifacts.tar.gz.
+
+    Contains: uploads/, eval_stdout.log, result.json, and artifacts/ subtree.
+    Internal layout:
+        bundle/
+          uploads/<op>.txt × N     (用户原始上传)
+          eval_stdout.log          (评测脚本完整 stdout+stderr)
+          result.json              (聚合结果)
+          artifacts/               (含 _compile_logs / _quarantine / csrc_ops / reports / mkb_run)
     """
-    ops = []
-    for kernel_dir in extracted.rglob("op_kernel"):
-        op_dir = kernel_dir.parent
-        # require sibling op_plugin/ + CMakeLists.txt to qualify
-        if (op_dir / "op_plugin").is_dir() and (op_dir / "CMakeLists.txt").is_file():
-            op_name = op_dir.name
-            if op_name not in BASELINE_OPS:
-                ops.append((op_name, op_dir))
-    # de-dup by name (first wins)
-    seen = set()
-    out = []
-    for name, _ in ops:
-        if name not in seen:
-            seen.add(name)
-            out.append(name)
-    return sorted(out)
+    archive = job_dir / "artifacts"
+    uploads = job_dir / "uploads"
+    has_anything = (
+        archive.is_dir() or uploads.is_dir()
+        or (job_dir / "eval_stdout.log").is_file()
+        or (job_dir / "result.json").is_file()
+    )
+    if not has_anything:
+        return None
+    tar_path = job_dir / "artifacts.tar.gz"
+    if tar_path.exists():
+        tar_path.unlink()
+    with tarfile.open(tar_path, "w:gz") as t:
+        if uploads.is_dir():
+            t.add(uploads, arcname="bundle/uploads")
+        for f in ("eval_stdout.log", "result.json"):
+            p = job_dir / f
+            if p.is_file():
+                t.add(p, arcname=f"bundle/{f}")
+        if archive.is_dir():
+            t.add(archive, arcname="bundle/artifacts")
+    return tar_path
 
 
-def reset_workspace() -> None:
-    """Restore example workspace to its baseline (only add/sqrt, no build artifacts)."""
+# ---------------- cann-bench backend ---------------- #
+
+def reset_workspace_cb() -> None:
+    """Restore cann-bench example workspace to baseline."""
     csrc = EXAMPLE_DIR / "csrc" / "ops"
     if csrc.is_dir():
         for child in csrc.iterdir():
@@ -86,41 +134,29 @@ def reset_workspace() -> None:
         p = EXAMPLE_DIR / d
         if p.exists():
             shutil.rmtree(p)
-    # remove any *.egg-info
     for p in EXAMPLE_DIR.glob("*.egg-info"):
         shutil.rmtree(p)
 
 
-def lay_down_ops(extracted: Path, op_names: List[str]) -> List[str]:
-    """Copy each user op dir into example workspace's csrc/ops/. Return successfully-copied names."""
-    csrc = EXAMPLE_DIR / "csrc" / "ops"
-    csrc.mkdir(parents=True, exist_ok=True)
-    laid = []
-    for op in op_names:
-        for kernel_dir in extracted.rglob("op_kernel"):
-            op_src = kernel_dir.parent
-            if op_src.name == op:
-                dest = csrc / op
-                if dest.exists():
-                    shutil.rmtree(dest)
-                shutil.copytree(op_src, dest)
-                laid.append(op)
-                break
-    return laid
+def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
+    base = EXAMPLE_DIR / "csrc" / "ops" / op_name
+    (base / "op_kernel").mkdir(parents=True, exist_ok=True)
+    (base / "op_plugin").mkdir(parents=True, exist_ok=True)
+    (base / "op_kernel" / f"{op_name}_kernel.cpp").write_text(parts["kernel_src"])
+    (base / "op_kernel" / f"{op_name}_launch.h").write_text(parts["launch_h_src"])
+    (base / "op_plugin" / f"{op_name}_plugin.cpp").write_text(parts["plugin_src"])
+    (base / "CMakeLists.txt").write_text(parts["cmake_src"])
+    return base
 
 
-def run_eval(case_id: Optional[int] = 1, timeout: int = 1800) -> Dict:
-    """Invoke cann-bench's evaluator. Returns dict with status/exit_code/stdout/stderr.
-
-    Wraps the full bash invocation so cann env is sourced first.
-    """
+def run_eval_cb(device_id: int, case_id: Optional[int] = 1, timeout: int = 1800) -> Dict:
     cmd_str = (
         f"source {CANN_SET_ENV} && "
         f"cd {CANN_BENCH_REPO} && "
         f"pip uninstall -y cann_bench cann_bench_golden 2>&1 | tail -1; "
         f"bash scripts/run_evaluation.sh "
         f"--source-dir examples/direct_launch_example "
-        f"--no-perf --device-id 0"
+        f"--no-perf --device-id {device_id}"
     )
     if case_id is not None:
         cmd_str += f" --case-id {case_id}"
@@ -144,39 +180,10 @@ def run_eval(case_id: Optional[int] = 1, timeout: int = 1800) -> Dict:
         }
 
 
-def collect_artifacts(job_archive_dir: Path) -> None:
-    """Copy reports + compile logs + quarantine source into job archive.
-
-    Mirrors the skill step-6 logic but local (no ssh/tar).
-    Excludes prof_data and *.cpp.o per skill.
-    """
-    job_archive_dir.mkdir(parents=True, exist_ok=True)
-    src_to_dst = [
-        (CANN_BENCH_REPO / "reports", job_archive_dir / "reports"),
-        (EXAMPLE_DIR / "_compile_logs", job_archive_dir / "_compile_logs"),
-        (EXAMPLE_DIR / "_quarantine", job_archive_dir / "_quarantine"),
-        (EXAMPLE_DIR / "csrc" / "ops", job_archive_dir / "csrc_ops"),
-    ]
-    for src, dst in src_to_dst:
-        if not src.exists():
-            continue
-        if dst.exists():
-            shutil.rmtree(dst)
-        # ignore_patterns: prof_data, *.cpp.o (skill step 6 design)
-        ignore = shutil.ignore_patterns("*prof_data*", "*.cpp.o", "CMakeFiles")
-        shutil.copytree(src, dst, ignore=ignore)
-
-
-def parse_eval_reports(job_archive_dir: Path) -> List[Dict]:
-    """Parse reports/eval_*.json into per-op verdicts.
-
-    Returns list of {operator, level, total_cases, passed_cases, ...}.
-    Empty list if no report (eval crashed before reporting).
-    """
+def parse_eval_reports_cb(job_archive_dir: Path) -> List[Dict]:
     reports_dir = job_archive_dir / "reports"
     if not reports_dir.is_dir():
         return []
-    # latest by mtime
     jsons = sorted(reports_dir.glob("eval_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not jsons:
         return []
@@ -184,18 +191,13 @@ def parse_eval_reports(job_archive_dir: Path) -> List[Dict]:
         data = json.loads(jsons[0].read_text())
     except (json.JSONDecodeError, OSError):
         return []
-    # cann-bench eval json schema (best-effort guess; structure may vary)
     op_results = data.get("operators") or data.get("op_results") or data.get("results") or []
     if isinstance(op_results, dict):
         op_results = list(op_results.values())
     return op_results
 
 
-def parse_compile_errors(job_archive_dir: Path) -> Dict[str, str]:
-    """Per-quarantined-op, extract the first compile error line from round-1 log.
-
-    Returns {op_name: short_error_excerpt}. Empty if logs missing.
-    """
+def parse_compile_errors_cb(job_archive_dir: Path) -> Dict[str, str]:
     log = job_archive_dir / "_compile_logs" / "compile_round_1.log"
     if not log.is_file():
         return {}
@@ -211,7 +213,6 @@ def parse_compile_errors(job_archive_dir: Path) -> Dict[str, str]:
         op = m.group("op")
         if op not in out:
             out[op] = m.group("msg").strip()
-    # also catch ld.lld errors and clang frontend errors not matching above
     if "fatal error: error in backend: not support bf16 type cast" in text:
         for op in re.findall(r"csrc/ops/([a-z_0-9]+)/op_kernel/[a-z_0-9]+_kernel\.cpp\.o", text):
             out.setdefault(op, "fatal error: not support bf16 type cast (clang exit 70)")
@@ -221,8 +222,7 @@ def parse_compile_errors(job_archive_dir: Path) -> Dict[str, str]:
     return out
 
 
-def extract_error_context(job_archive_dir: Path, op: str, lines_around: int = 5) -> Optional[str]:
-    """For a quarantined op, find the source line of first error and return ±N lines."""
+def extract_error_context_cb(job_archive_dir: Path, op: str, lines_around: int = 5) -> Optional[str]:
     log = job_archive_dir / "_compile_logs" / "compile_round_1.log"
     if not log.is_file():
         return None
@@ -253,98 +253,496 @@ def extract_error_context(job_archive_dir: Path, op: str, lines_around: int = 5)
     return "\n".join(snippet)
 
 
+# ---------------- MKB backend ---------------- #
+
+def _mkb_out_dir() -> Path:
+    return (MKB_REPO / "output" / MKB_LANG / MKB_STRATEGY
+            / f"{MKB_TEMPERATURE}-{MKB_TOP_P}" / MKB_MODEL_NAME / MKB_RUN)
+
+
+def _load_mkb_dataset() -> Dict[str, Dict]:
+    """从 MKB repo 加载 dataset 字典 (op_name → {category}).
+
+    用 subprocess 走一道 python3 而不是直接 import, 因为 MKB 不在我们 PYTHONPATH 里
+    且自己有 deps (config.py, dataset.py).
+    """
+    cmd = (
+        f"cd {MKB_REPO} && python3 -c "
+        "'import json, sys; sys.path.insert(0, \".\"); "
+        "from dataset import dataset; print(json.dumps(dataset))'"
+    )
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            return {}
+        return json.loads(proc.stdout)
+    except Exception:
+        return {}
+
+
+def reset_workspace_mkb(op_names: List[str]) -> None:
+    """清掉 MKB 上次留下的 result.json + .txt 输出, 防止增量缓存挡道."""
+    out_dir = _mkb_out_dir()
+    if not out_dir.is_dir():
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return
+    # 删 result_*.json (强制重跑)
+    for f in out_dir.glob("result_*.json"):
+        f.unlink()
+    rj = out_dir / "result.json"
+    if rj.exists():
+        rj.unlink()
+    # 删旧 .txt (避免上次提的 op 残留)
+    for f in out_dir.glob("*.txt"):
+        f.unlink()
+
+
+def assemble_mkb(op_name: str, parts: Dict[str, str]) -> Path:
+    """把 6 字符串重新写成 .txt 摆到 MKB output/.../<op>.txt."""
+    out_dir = _mkb_out_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"{op_name}.txt"
+    # MKB .txt 的格式就是 6 个赋值字符串. 直接重新拼 (跟用户上传的等价).
+    parts_order = anti_hack.EXPECTED_VARS_MKB
+    body_parts = []
+    for v in parts_order:
+        body_parts.append(f"{v}=r'''\n{parts[v]}\n'''")
+    path.write_text("\n\n".join(body_parts))
+    return path
+
+
+def run_eval_mkb(device_id: int, categories: List[str], timeout: int = 1800) -> Dict:
+    """跑 MKB run_cc_static.sh. ASCEND_RT_VISIBLE_DEVICES=device_id."""
+    if not categories:
+        return {"exit_code": 0, "stdout": "", "stderr": "no categories", "timed_out": False}
+    cat_str = " ".join(categories)
+    # PYTHONUNBUFFERED=1 强制 evaluation.py 的 print 不缓冲, 这样即使被 SIGKILL
+    # 也能从 stdout 看到跑到了哪个 op, 排查崩溃位置.
+    cmd_str = (
+        f"source {CANN_SET_ENV} && "
+        f"cd {MKB_REPO} && "
+        f"PYTHONUNBUFFERED=1 "
+        f"ASCEND_RT_VISIBLE_DEVICES={device_id} "
+        f"STRATEGY={MKB_STRATEGY} CATEGORIES='{cat_str}' RUNS=1 "
+        f"bash run_cc_static.sh"
+    )
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", cmd_str],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return {
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired as e:
+        return {
+            "exit_code": -1,
+            "stdout": e.stdout or "",
+            "stderr": (e.stderr or "") + f"\n[TIMEOUT after {timeout}s]",
+            "timed_out": True,
+        }
+
+
+def parse_eval_reports_mkb(categories: List[str]) -> Dict[str, Dict]:
+    """读 MKB 的 output/.../result_<cat>.json 合并成 {op_name: result_item}.
+
+    单 category 时 evaluation.py 写 result_<cat>.json; 全跑时写 result.json.
+    """
+    out_dir = _mkb_out_dir()
+    merged: Dict[str, Dict] = {}
+    if not out_dir.is_dir():
+        return merged
+    candidates = []
+    if categories:
+        candidates.append(out_dir / f"result_{'_'.join(sorted(categories))}.json")
+        for c in categories:
+            candidates.append(out_dir / f"result_{c}.json")
+    candidates.append(out_dir / "result.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text())
+                if isinstance(data, dict):
+                    merged.update(data)
+            except (json.JSONDecodeError, OSError):
+                pass
+    return merged
+
+
+def _watch_mkb_progress(
+    job_id: str, laid_set: set, categories: List[str], stop_event: threading.Event,
+) -> None:
+    """后台 watcher: 每 3s 数 MKB 写到 result_*.json 里属于本 job 的 op 条目数, 更新 db.compile_done.
+
+    evaluation.py 是增量写: 跑完一个 op 立刻 _persist().
+    我们只数属于 laid_set (本 job 上传的) 的 op, 排除 evaluation.py 自己 skip 的其它 op.
+    """
+    out_dir = _mkb_out_dir()
+    last_done = -1
+    while not stop_event.is_set():
+        try:
+            done = 0
+            # 多 category: 每个 result_<cat>.json 都数, 取属于 laid_set 的 op
+            json_files = list(out_dir.glob("result_*.json")) + [out_dir / "result.json"]
+            seen: set = set()
+            for jp in json_files:
+                if not jp.is_file():
+                    continue
+                try:
+                    data = json.loads(jp.read_text())
+                except (json.JSONDecodeError, OSError):
+                    continue
+                if isinstance(data, dict):
+                    for op in data.keys():
+                        if op in laid_set and op not in seen:
+                            seen.add(op)
+                            done += 1
+            if done != last_done:
+                db.update_progress(job_id, compile_done=done)
+                last_done = done
+        except Exception:
+            pass
+        # 用 wait 而非 sleep, 收到 stop 立即退出
+        if stop_event.wait(3.0):
+            break
+    """读 output/.../result_<cat>.json 合并成 {op_name: result_item}."""
+    out_dir = _mkb_out_dir()
+    merged: Dict[str, Dict] = {}
+    if not out_dir.is_dir():
+        return merged
+    # 单 category 用 result_<cat>.json; 多 category 用 result_<cat1>_<cat2>.json
+    candidates = []
+    if categories:
+        candidates.append(out_dir / f"result_{'_'.join(sorted(categories))}.json")
+        for c in categories:
+            candidates.append(out_dir / f"result_{c}.json")
+    candidates.append(out_dir / "result.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text())
+                if isinstance(data, dict):
+                    merged.update(data)
+            except (json.JSONDecodeError, OSError):
+                pass
+    return merged
+
+
+# ---------------- entry ---------------- #
+
 def evaluate_submission(
-    upload_path: Path,
     job_id: str,
+    device_id: Optional[int] = None,
     case_id: Optional[int] = 1,
     timeout: int = 1800,
 ) -> Dict:
-    """Top-level entry point. Returns a result dict suitable for report rendering."""
+    if device_id is None:
+        device_id = EVAL_NPU_DEVICE_ID_DEFAULT
     job_dir = DATA_ROOT / "jobs" / job_id
-    extracted = job_dir / "extracted"
+    uploads_dir = job_dir / "uploads"
     archive = job_dir / "artifacts"
 
-    extract_upload(upload_path, extracted)
-    op_names = discover_ops(extracted)
-    if not op_names:
+    if not uploads_dir.is_dir():
         return {
-            "ops": [],
-            "summary": "0/0 ops (no valid csrc/ops/<op>/ found in upload)",
+            "ops": [], "summary": "0/0 ops (no uploads/ dir)",
+            "backend": "unknown",
+            "eval": {"exit_code": None, "stdout": "", "stderr": "", "timed_out": False},
+        }
+    txt_files = sorted(uploads_dir.glob("*.txt"))
+    if not txt_files:
+        return {
+            "ops": [], "summary": "0/0 ops (no .txt files)",
+            "backend": "unknown",
             "eval": {"exit_code": None, "stdout": "", "stderr": "", "timed_out": False},
         }
 
-    reset_workspace()
-    laid = lay_down_ops(extracted, op_names)
-    eval_result = run_eval(case_id=case_id, timeout=timeout)
-    collect_artifacts(archive)
-    op_results = parse_eval_reports(archive)
-    compile_errors = parse_compile_errors(archive)
+    # Phase 1: parse + format detect.
+    # 各 backend 自己跑 anti_hack: cann_bench 在 _eval_cann_bench 内调 web 内嵌规则,
+    # mkb 在 _eval_mkb 内 subprocess 调 AKB check_hack. anti_hack_pass/fail 计数
+    # 也在各 backend 里写, 不在这里统一.
+    db.update_progress(job_id, phase="anti_hack")
+    parsed: List[Tuple[str, Dict[str, str], str, list, Optional[str]]] = []
+    # tuple: (op_name, parts, fmt, violations(asdict list, 此时只填 parse err 的; backend 会补全), parse_error)
+    for txt in txt_files:
+        op_name = txt.stem
+        try:
+            content = txt.read_text(errors="replace")
+            parts, fmt = anti_hack.parse_txt(content, str(txt))
+        except ValueError as e:
+            parsed.append((op_name, {}, "unknown", [], str(e)))
+            continue
+        # 不在这里 validate; backend 自己根据 fmt 跑对应规则
+        parsed.append((op_name, parts, fmt, [], None))
 
-    # per-op verdict aggregation
-    per_op = []
-    csrc_dirs = {p.name for p in (archive / "csrc_ops").iterdir() if p.is_dir()} if (archive / "csrc_ops").is_dir() else set()
-    quarantine_dirs = {p.name for p in (archive / "_quarantine").iterdir() if p.is_dir()} if (archive / "_quarantine").is_dir() else set()
-    by_name_eval = {r.get("operator", r.get("name", "")).lower(): r for r in op_results if isinstance(r, dict)}
+    # 强制单格式 (app.py 已经在上传时过一次, 这里再防御一次)
+    fmts = {p[2] for p in parsed if p[2] != "unknown"}
+    if len(fmts) > 1:
+        return {
+            "ops": [{
+                "op": p[0], "verdict": "anti_hack_fail", "backend": p[2],
+                "summary": "job 内混传了多种格式, 此 job 已拒绝",
+                "violations": p[3], "case_pass": 0, "case_total": 0,
+            } for p in parsed],
+            "summary": f"0/{len(parsed)} ops passed (mixed formats: {fmts})",
+            "backend": "mixed",
+            "eval": {"exit_code": None, "stdout": "", "stderr": "mixed formats rejected", "timed_out": False},
+        }
+    backend = (next(iter(fmts)) if fmts else "unknown")
 
-    for op in laid:
-        if op in quarantine_dirs:
-            err = compile_errors.get(op, "compile failed (no error message extracted)")
-            ctx = extract_error_context(archive, op)
-            per_op.append({
-                "op": op,
-                "verdict": "compile_fail",
-                "summary": err,
-                "context": ctx,
-                "case_pass": 0,
-                "case_total": 0,
-            })
-        elif op in csrc_dirs:
-            # compiled OK; check eval
-            eval_record = by_name_eval.get(op.lower()) or by_name_eval.get(op.replace("_", "").lower())
-            if eval_record:
-                cases = eval_record.get("cases") or []
-                passed = sum(1 for c in cases if c.get("passed"))
-                total = len(cases)
-                verdict = "passed" if passed == total and total > 0 else "accuracy_fail"
-                per_op.append({
-                    "op": op,
-                    "verdict": verdict,
-                    "summary": f"{passed}/{total} cases passed",
-                    "case_pass": passed,
-                    "case_total": total,
-                    "raw": eval_record,
-                })
-            else:
-                # compiled but no eval record — eval crashed or skipped
-                crash_hint = ""
-                if "RuntimeError:" in eval_result["stdout"]:
-                    m = re.search(r"RuntimeError:[^\n]+", eval_result["stdout"])
-                    if m:
-                        crash_hint = m.group(0)[:200]
-                per_op.append({
-                    "op": op,
-                    "verdict": "eval_aborted",
-                    "summary": crash_hint or "compiled but no eval result (eval may have crashed)",
-                    "case_pass": 0,
-                    "case_total": 0,
-                })
-        else:
-            per_op.append({
-                "op": op,
-                "verdict": "unknown",
-                "summary": "op disappeared (neither built nor quarantined)",
-                "case_pass": 0,
-                "case_total": 0,
-            })
-
-    passed_n = sum(1 for o in per_op if o["verdict"] == "passed")
-    summary = f"{passed_n}/{len(per_op)} ops passed"
-
-    # cleanup workspace so the next job starts clean
-    reset_workspace()
-
+    # Phase 2 + 3: 按 backend 分发 build/eval + 聚合
+    if backend == "cann_bench":
+        return _eval_cann_bench(job_id, parsed, archive, device_id=device_id, case_id=case_id, timeout=timeout)
+    if backend == "mkb":
+        return _eval_mkb(job_id, parsed, archive, device_id=device_id, timeout=timeout)
+    # all parse-failed
     return {
-        "ops": per_op,
-        "summary": summary,
+        "ops": [{
+            "op": p[0], "verdict": "anti_hack_fail", "backend": "unknown",
+            "summary": f"parse error: {p[4]}",
+            "violations": [], "case_pass": 0, "case_total": 0,
+        } for p in parsed],
+        "summary": f"0/{len(parsed)} ops passed (all unparseable)",
+        "backend": "unknown",
+        "eval": {"exit_code": None, "stdout": "", "stderr": "no parseable .txt", "timed_out": False},
+    }
+
+
+def _eval_cann_bench(
+    job_id: str,
+    parsed: list,
+    archive: Path,
+    device_id: int,
+    case_id: Optional[int],
+    timeout: int,
+) -> Dict:
+    job_dir = DATA_ROOT / "jobs" / job_id
+    # cann_bench anti_hack (web 内嵌规则, 还没迁出去): 跑每个 op 的 validate_cann_bench
+    # 把 vlist 写回 parsed (in-place), 后面汇总时复用
+    for idx, (op_name, parts, fmt, _, parse_err) in enumerate(parsed):
+        if parse_err:
+            continue   # 已有 parse error, vlist 保持空
+        vlist = anti_hack.validate_cann_bench(parts, op_name)
+        parsed[idx] = (op_name, parts, fmt, [asdict(v) for v in vlist], parse_err)
+
+    ah_pass = sum(
+        1 for op, parts, fmt, vlist, perr in parsed
+        if (not perr) and (not anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]))
+    )
+    db.update_progress(job_id, anti_hack_pass=ah_pass, anti_hack_fail=len(parsed) - ah_pass)
+
+    reset_workspace_cb()
+    laid_ops: List[str] = []
+    for op_name, parts, fmt, vlist, parse_err in parsed:
+        if parse_err or anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
+            continue
+        assemble_cb(op_name, parts)
+        laid_ops.append(op_name)
+
+    db.update_progress(job_id, phase="compiling", compile_total=len(laid_ops), compile_done=0)
+    eval_result: dict
+    if laid_ops:
+        eval_result = run_eval_cb(device_id=device_id, case_id=case_id, timeout=timeout)
+        # cann-bench monolithic build: 没有中间进度, 直接全标完成
+        db.update_progress(job_id, compile_done=len(laid_ops))
+        collect_artifacts_cb(archive)
+    else:
+        eval_result = {"exit_code": None, "stdout": "", "stderr": "no op passed anti-hack", "timed_out": False}
+    db.update_progress(job_id, phase="collecting")
+
+    if eval_result.get("stdout") or eval_result.get("stderr"):
+        (job_dir / "eval_stdout.log").write_text(
+            (eval_result.get("stdout") or "") + "\n--- stderr ---\n" + (eval_result.get("stderr") or ""),
+            errors="replace",
+        )
+    # pack_artifacts moved to worker.py (after result.json is saved)
+
+    op_results = parse_eval_reports_cb(archive)
+    compile_errors = parse_compile_errors_cb(archive)
+    csrc_dirs = {p.name for p in (archive / "csrc_ops").iterdir() if p.is_dir()} \
+        if (archive / "csrc_ops").is_dir() else set()
+    quarantine_dirs = {p.name for p in (archive / "_quarantine").iterdir() if p.is_dir()} \
+        if (archive / "_quarantine").is_dir() else set()
+    by_name_eval = {
+        r.get("operator", r.get("name", "")).lower(): r
+        for r in op_results if isinstance(r, dict)
+    }
+
+    per_op = []
+    for op_name, parts, fmt, vlist, parse_err in parsed:
+        common = {"op": op_name, "backend": "cann_bench", "violations": vlist}
+        if parse_err:
+            per_op.append({**common, "verdict": "anti_hack_fail",
+                           "summary": f"parse error: {parse_err}",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        if anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
+            err_n = sum(1 for v in vlist if v["severity"] == "error")
+            per_op.append({**common, "verdict": "anti_hack_fail",
+                           "summary": f"未通过 anti-hack ({err_n} 条 error)",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        if op_name in quarantine_dirs:
+            err = compile_errors.get(op_name, "compile failed")
+            ctx = extract_error_context_cb(archive, op_name)
+            per_op.append({**common, "verdict": "compile_fail",
+                           "summary": err, "context": ctx,
+                           "case_pass": 0, "case_total": 0})
+        elif op_name in csrc_dirs:
+            rec = by_name_eval.get(op_name.lower()) or by_name_eval.get(op_name.replace("_", "").lower())
+            if rec:
+                cases = rec.get("cases") or []
+                p = sum(1 for c in cases if c.get("passed"))
+                t = len(cases)
+                v = "passed" if p == t and t > 0 else "accuracy_fail"
+                per_op.append({**common, "verdict": v, "case_pass": p, "case_total": t,
+                               "summary": f"{p}/{t} cases passed", "raw": rec})
+            else:
+                hint = ""
+                m = re.search(r"RuntimeError:[^\n]+", eval_result.get("stdout", ""))
+                if m:
+                    hint = m.group(0)[:200]
+                per_op.append({**common, "verdict": "eval_aborted",
+                               "summary": hint or "compiled but no eval result",
+                               "case_pass": 0, "case_total": 0})
+        else:
+            per_op.append({**common, "verdict": "unknown",
+                           "summary": "op disappeared (neither built nor quarantined)",
+                           "case_pass": 0, "case_total": 0})
+
+    passed = sum(1 for o in per_op if o["verdict"] == "passed")
+    reset_workspace_cb()
+    return {
+        "ops": per_op, "summary": f"{passed}/{len(per_op)} ops passed",
+        "backend": "cann_bench", "eval": eval_result,
+    }
+
+
+def _eval_mkb(job_id: str, parsed: list, archive: Path, device_id: int, timeout: int) -> Dict:
+    job_dir = DATA_ROOT / "jobs" / job_id
+    uploads_dir = job_dir / "uploads"
+
+    # MKB anti_hack: subprocess 调 AKB tools/check_hack.py 拿 per-op verdict
+    akb_verdicts, akb_stdout = anti_hack.validate_mkb_via_akb(
+        uploads_dir, AKB_REPO, python_exe=AKB_PYTHON, timeout=300,
+    )
+    # 把 AKB stdout 落盘备查
+    (job_dir / "akb_check_stdout.log").write_text(akb_stdout, errors="replace")
+
+    # 把 AKB verdict 写回 parsed (in-place); parse error 的保持空 (parse_err 已记)
+    for idx, (op_name, parts, fmt, _, parse_err) in enumerate(parsed):
+        if parse_err:
+            continue
+        akb_vlist = akb_verdicts.get(op_name, [])
+        parsed[idx] = (op_name, parts, fmt, [asdict(v) for v in akb_vlist], parse_err)
+
+    # 计数 + 写 db
+    ah_pass = sum(
+        1 for op, parts, fmt, vlist, perr in parsed
+        if (not perr) and (not anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]))
+    )
+    db.update_progress(job_id, anti_hack_pass=ah_pass, anti_hack_fail=len(parsed) - ah_pass)
+
+    # 摆 .txt + 收集 categories (只针对通过 AKB anti_hack 的)
+    laid_ops: List[str] = []
+    ds = _load_mkb_dataset()
+    op_to_cat: Dict[str, str] = {}
+    for op_name, parts, fmt, vlist, parse_err in parsed:
+        if parse_err or anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
+            continue
+        if op_name not in ds:
+            # 不在 MKB dataset → 评测器找不到, 标记 (AKB 一般也会标 SKIP)
+            continue
+        op_to_cat[op_name] = ds[op_name].get("category", "unknown")
+        laid_ops.append(op_name)
+
+    db.update_progress(job_id, phase="compiling", compile_total=len(laid_ops), compile_done=0)
+
+    if laid_ops:
+        reset_workspace_mkb(laid_ops)
+        for op_name in laid_ops:
+            parts = next(p[1] for p in parsed if p[0] == op_name)
+            assemble_mkb(op_name, parts)
+        categories = sorted(set(op_to_cat.values()))
+
+        # 起 watcher 线程: 跑 subprocess 期间每 3s 数 result_*.json 条目, 写 compile_done.
+        stop_event = threading.Event()
+        laid_set = set(laid_ops)
+        watcher = threading.Thread(
+            target=_watch_mkb_progress,
+            args=(job_id, laid_set, categories, stop_event),
+            daemon=True, name=f"mkb-watcher-{job_id[:6]}",
+        )
+        watcher.start()
+        try:
+            eval_result = run_eval_mkb(device_id=device_id, categories=categories, timeout=timeout)
+        finally:
+            stop_event.set()
+            watcher.join(timeout=5)
+
+        collect_artifacts_mkb(archive, _mkb_out_dir())
+    else:
+        eval_result = {"exit_code": None, "stdout": "", "stderr": "no op passed anti-hack or in MKB dataset", "timed_out": False}
+        categories = []
+
+    db.update_progress(job_id, phase="collecting")
+
+    if eval_result.get("stdout") or eval_result.get("stderr"):
+        (job_dir / "eval_stdout.log").write_text(
+            (eval_result.get("stdout") or "") + "\n--- stderr ---\n" + (eval_result.get("stderr") or ""),
+            errors="replace",
+        )
+    # pack_artifacts moved to worker.py (after result.json is saved)
+
+    mkb_results = parse_eval_reports_mkb(categories) if categories else {}
+
+    per_op = []
+    for op_name, parts, fmt, vlist, parse_err in parsed:
+        common = {"op": op_name, "backend": "mkb", "violations": vlist}
+        if parse_err:
+            per_op.append({**common, "verdict": "anti_hack_fail",
+                           "summary": f"parse error: {parse_err}",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        if anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
+            err_n = sum(1 for v in vlist if v["severity"] == "error")
+            per_op.append({**common, "verdict": "anti_hack_fail",
+                           "summary": f"未通过 anti-hack ({err_n} 条 error)",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        if op_name not in ds:
+            per_op.append({**common, "verdict": "anti_hack_fail",
+                           "summary": f"算子名 '{op_name}' 不在 MKB dataset 里, 评测器无法找到",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        rec = mkb_results.get(op_name)
+        if rec is None:
+            per_op.append({**common, "verdict": "eval_aborted",
+                           "summary": "MKB 评测未产生该 op 的结果 (脚本可能崩了)",
+                           "case_pass": 0, "case_total": 0})
+            continue
+        # MKB result_item: {compiled, correctness, performance, correctness_info?}
+        if not rec.get("compiled"):
+            per_op.append({**common, "verdict": "compile_fail",
+                           "summary": rec.get("correctness_info") or "compile 失败",
+                           "raw": rec, "case_pass": 0, "case_total": 1})
+        elif not rec.get("correctness"):
+            per_op.append({**common, "verdict": "accuracy_fail",
+                           "summary": rec.get("correctness_info") or "accuracy 不通过",
+                           "raw": rec, "case_pass": 0, "case_total": 1})
+        else:
+            perf = rec.get("performance")
+            per_op.append({**common, "verdict": "passed",
+                           "summary": f"通过 (perf={perf})",
+                           "raw": rec, "case_pass": 1, "case_total": 1})
+
+    passed = sum(1 for o in per_op if o["verdict"] == "passed")
+    return {
+        "ops": per_op, "summary": f"{passed}/{len(per_op)} ops passed",
+        "backend": "mkb", "categories": list(op_to_cat.values()),
         "eval": eval_result,
     }

@@ -13,27 +13,49 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import List
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import db, eval_runner, report_render, worker
+from . import anti_hack, db, report_render, worker
 
 DATA_ROOT = Path(os.environ.get("CANN_EVAL_DATA", "/app/data"))
+DEFAULT_DEVICE_ID = int(os.environ.get("EVAL_NPU_DEVICE_ID", "0"))
+
+# 服务角色: 'human' (默认) 给团队成员浏览器用, 含上传表单;
+# 'agent' 给程序用, 上传页改成 API 文档 + 历史只读, POST /upload 返 403
+SERVICE_ROLE = os.environ.get("SERVICE_ROLE", "human").lower()
+if SERVICE_ROLE not in ("human", "agent"):
+    log.warning(f"unknown SERVICE_ROLE={SERVICE_ROLE!r}, falling back to 'human'")
+    SERVICE_ROLE = "human"
+
+# 公网/内网可达的 URL — 用在 /api/v1/help 和模板的 curl 示例 / 跨服务链接里
+# 部署时设成实际可达的 URL (如 http://your-host:8765);
+# 不设则 fallback 到 localhost:<port> (走 SSH 隧道时用)
+_self_port = os.environ.get("CANN_EVAL_PORT", "8765")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", f"http://localhost:{_self_port}").rstrip("/")
+PEER_BASE_URL = os.environ.get("PEER_BASE_URL", "").rstrip("/")  # 没配就在模板里隐藏跨链
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
 
 log = logging.getLogger("cann_eval_web.app")
 
-app = FastAPI(title="cann-bench eval service")
+app = FastAPI(title="kernel evaluation service")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# 注入到所有模板渲染时可用的全局变量
+templates.env.globals["service_role"] = SERVICE_ROLE
+templates.env.globals["service_label"] = (
+    "Agent 服务 · 只读 + API" if SERVICE_ROLE == "agent" else "人提交"
+)
+templates.env.globals["self_url"] = PUBLIC_BASE_URL
+templates.env.globals["peer_url"] = PEER_BASE_URL
 
 
 @app.on_event("startup")
@@ -49,52 +71,98 @@ def _start_worker_thread() -> None:
 
 @app.get("/", response_class=HTMLResponse)
 def upload_page(request: Request):
-    return templates.TemplateResponse(request, "upload.html", {})
+    """SERVICE_ROLE 决定渲染哪个模板:
+    - human: upload.html (含上传表单)
+    - agent: upload_agent.html (只展示 API 文档, 无表单)
+    """
+    template = "upload_agent.html" if SERVICE_ROLE == "agent" else "upload.html"
+    return templates.TemplateResponse(
+        request, template, {"default_device_id": DEFAULT_DEVICE_ID},
+    )
+
+
+_OP_NAME_RE = __import__("re").compile(r"^[a-z][a-z0-9_]*$")
 
 
 @app.post("/upload")
-async def upload(file: UploadFile = File(...)):
-    name = (file.filename or "").lower()
-    if not name.endswith((".tar.gz", ".tgz", ".tar", ".zip")):
-        raise HTTPException(400, "Only .tar.gz / .tgz / .tar / .zip are accepted")
+async def upload(
+    files: List[UploadFile] = File(...),
+    device_id: int = Form(...),
+    alias: str = Form(""),
+):
+    if SERVICE_ROLE == "agent":
+        raise HTTPException(
+            403,
+            "本服务为 Agent (API only), 不接受网页表单上传. "
+            "Agent 程序请走 POST /api/v1/submit (multipart/form-data, 同样字段).",
+        )
+    """接受 1 个或多个 .txt 文件 + NPU 板号. 每个文件 = 一个算子, op 名 = 文件名 stem.
 
-    # save first, then peek at op count for db record
-    tmp_id = "_tmp_" + os.urandom(4).hex()
-    tmp_dir = DATA_ROOT / "jobs" / tmp_id
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    ext = ".tar.gz" if name.endswith(".tar.gz") else ("." + name.rsplit(".", 1)[-1])
-    upload_path = tmp_dir / f"upload{ext}"
-    with upload_path.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+    校验:
+      - 至少 1 个文件
+      - device_id 在 0-15 之间
+      - 每个文件名必须是 <op>.txt, op 满足 ^[a-z][a-z0-9_]*$
+      - 文件名不重复
+    成功后落到 data/jobs/<id>/uploads/<op>.txt 并入队 (绑定到指定 device_id).
+    """
+    if not files:
+        raise HTTPException(400, "至少要上传 1 个 .txt")
+    if device_id < 0 or device_id > 15:
+        raise HTTPException(400, f"device_id 必须在 0-15 之间, 收到 {device_id}")
 
-    # peek at op count by extracting briefly to a side dir
-    peek_dir = tmp_dir / "_peek"
-    try:
-        eval_runner.extract_upload(upload_path, peek_dir)
-        ops = eval_runner.discover_ops(peek_dir)
-    except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(400, f"failed to read upload: {e}")
-    finally:
-        # we don't need the peek extraction anymore; worker will re-extract clean
-        if peek_dir.exists():
-            shutil.rmtree(peek_dir, ignore_errors=True)
+    ops_seen: dict[str, str] = {}   # op_name → original filename, 用于查重
+    saved: list[tuple[str, bytes]] = []   # [(op_name, content_bytes)]
+    for f in files:
+        name = (f.filename or "").strip()
+        if not name.lower().endswith(".txt"):
+            raise HTTPException(400, f"'{name}' 不是 .txt 文件")
+        op_name = os.path.basename(name)[:-4]   # strip .txt
+        if not _OP_NAME_RE.match(op_name):
+            raise HTTPException(
+                400, f"算子名 '{op_name}' 不合法 (要 ^[a-z][a-z0-9_]*$); 文件名: {name}",
+            )
+        if op_name in ops_seen:
+            raise HTTPException(400, f"算子名 '{op_name}' 重复 (已有 {ops_seen[op_name]})")
+        ops_seen[op_name] = name
+        content = await f.read()
+        saved.append((op_name, content))
 
-    if not ops:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(400, "No valid csrc/ops/<op>/{op_kernel,op_plugin,CMakeLists.txt} found in upload")
+    # 在落盘前: 解析 + detect format + 强制单 format
+    formats: dict[str, str] = {}
+    for op_name, content in saved:
+        try:
+            _, fmt = anti_hack.parse_txt(content.decode("utf-8", errors="replace"), f"<{op_name}.txt>")
+        except ValueError as e:
+            raise HTTPException(400, f"算子 '{op_name}' 的 .txt 解析失败: {e}")
+        formats[op_name] = fmt
+    distinct_fmts = set(formats.values())
+    if len(distinct_fmts) > 1:
+        raise HTTPException(
+            400,
+            "本次提交混传了多种格式 (cann-bench 4-string 和 MKB 6-string), "
+            f"必须分两次提. 检测到: {formats}",
+        )
 
-    # create real job, rename dir
-    job_id = db.new_job(ops_count=len(ops))
-    final_dir = DATA_ROOT / "jobs" / job_id
-    tmp_dir.rename(final_dir)
-    log.info(f"[{job_id}] queued — {len(ops)} ops: {ops}")
+    # create job + persist .txt files
+    job_id = db.new_job(ops_count=len(saved), device_id=device_id, alias=alias)
+    job_dir = DATA_ROOT / "jobs" / job_id
+    uploads = job_dir / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    for op_name, content in saved:
+        (uploads / f"{op_name}.txt").write_bytes(content)
+    log.info(f"[{job_id}] queued{(' (' + alias + ')') if alias else ''} — {len(saved)} ops on NPU {device_id}: {sorted(ops_seen.keys())}")
     return RedirectResponse(url=f"/jobs/{job_id}", status_code=303)
 
 
 @app.get("/jobs", response_class=HTMLResponse)
 def jobs_list(request: Request):
     rows = db.list_jobs(limit=200)
+    if SERVICE_ROLE == "agent":
+        # 给每行附加单 op 提取的 verdict (compile/correctness/perf)
+        for r in rows:
+            job_dir = DATA_ROOT / "jobs" / r["id"]
+            r["verdict_info"] = report_render.extract_single_op_verdict(job_dir)
+        return templates.TemplateResponse(request, "jobs_agent.html", {"jobs": rows})
     return templates.TemplateResponse(request, "jobs.html", {"jobs": rows})
 
 
@@ -112,6 +180,254 @@ def job_status_api(job_id: str):
     if job is None:
         raise HTTPException(404, "job not found")
     return JSONResponse(job)
+
+
+# ====================================================================
+# JSON API for programmatic agents (SSH tunnel + curl).
+# Versioned under /api/v1/* so HTML routes & old /api/jobs/<id> stay stable.
+# 设计: 完全异步 (submit 返 job_id, agent polling), 复用同一队列, 不引入 session.
+# ====================================================================
+
+@app.post("/api/v1/submit")
+async def api_v1_submit(
+    files: List[UploadFile] = File(...),
+    device_id: int = Form(...),
+    alias: str = Form(""),
+):
+    """Agent-friendly 提交接口. 跟 /upload 同样语义, 但返 JSON (job_id) 不重定向.
+
+    Agent role (SERVICE_ROLE=agent) 下:
+      - **每次只允许 1 个 .txt** (1 算子)
+      - 强制 alias 非空 (用作 group key)
+      - group_id = alias::op_name, version 自动递增
+      - 返回 { job_id, group_id, version, ... }
+
+    Human role 下: 不限文件数, 不算 group/version (兼容老行为).
+    """
+    if not files:
+        raise HTTPException(400, "至少要上传 1 个 .txt")
+    if device_id < 0 or device_id > 15:
+        raise HTTPException(400, f"device_id 必须在 0-15 之间, 收到 {device_id}")
+
+    # Agent 角色: 1 文件 + 强制 alias
+    if SERVICE_ROLE == "agent":
+        if len(files) != 1:
+            raise HTTPException(
+                400,
+                f"Agent 服务每次提交只允许 1 个 .txt (1 算子, 1 个版本), 收到 {len(files)} 个文件. "
+                "如需并行多版本探索, 多次调 /api/v1/submit, 同一 alias 同一算子的提交会自动 v0/v1/v2... 递增"
+            )
+        if not alias.strip():
+            raise HTTPException(
+                400,
+                "Agent 服务必须指定 alias (作为 agent 标识 + group key 一部分). "
+                "建议: alias 用 agent 自己的标识 (如 'my_agent' 或 'team_X-experiment')"
+            )
+
+    ops_seen: dict[str, str] = {}
+    saved: list[tuple[str, bytes]] = []
+    for f in files:
+        name = (f.filename or "").strip()
+        if not name.lower().endswith(".txt"):
+            raise HTTPException(400, f"'{name}' 不是 .txt 文件")
+        op_name = os.path.basename(name)[:-4]
+        if not _OP_NAME_RE.match(op_name):
+            raise HTTPException(400, f"算子名 '{op_name}' 不合法 (要 ^[a-z][a-z0-9_]*$)")
+        if op_name in ops_seen:
+            raise HTTPException(400, f"算子名 '{op_name}' 重复")
+        ops_seen[op_name] = name
+        content = await f.read()
+        saved.append((op_name, content))
+
+    formats: dict[str, str] = {}
+    for op_name, content in saved:
+        try:
+            _, fmt = anti_hack.parse_txt(content.decode("utf-8", errors="replace"), f"<{op_name}.txt>")
+        except ValueError as e:
+            raise HTTPException(400, f"算子 '{op_name}' 的 .txt 解析失败: {e}")
+        formats[op_name] = fmt
+    distinct_fmts = set(formats.values())
+    if len(distinct_fmts) > 1:
+        raise HTTPException(400, f"混传了多种格式: {formats}")
+
+    # 走 group/version 路径 (agent role) 还是普通 (human role)
+    if SERVICE_ROLE == "agent":
+        single_op = saved[0][0]
+        job_id, group_id, version = db.new_job_with_group(
+            ops_count=1, device_id=device_id, alias=alias, op_name=single_op,
+        )
+    else:
+        job_id = db.new_job(ops_count=len(saved), device_id=device_id, alias=alias)
+        group_id, version = "", 0
+
+    job_dir = DATA_ROOT / "jobs" / job_id
+    uploads = job_dir / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    for op_name, content in saved:
+        (uploads / f"{op_name}.txt").write_bytes(content)
+    log.info(
+        f"[{job_id}] (api {SERVICE_ROLE}) queued{(' (' + alias + ')') if alias else ''} — "
+        f"{len(saved)} ops on NPU {device_id}"
+        f"{f' [{group_id} v{version}]' if SERVICE_ROLE == 'agent' else ''}: "
+        f"{sorted(ops_seen.keys())}"
+    )
+    resp = {
+        "job_id": job_id,
+        "status_url": f"/api/v1/jobs/{job_id}",
+        "result_url": f"/api/v1/jobs/{job_id}/result",
+        "report_url": f"/report/{job_id}",
+        "ops": sorted(ops_seen.keys()),
+        "device_id": device_id,
+        "alias": alias,
+    }
+    if SERVICE_ROLE == "agent":
+        resp["group_id"] = group_id
+        resp["version"] = version
+    return JSONResponse(resp, status_code=202)
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def api_v1_job_status(job_id: str):
+    """轮询用. 返当前 status / phase / 进度计数.
+
+    Agent 用法: while True: r = curl /api/v1/jobs/<id>; if r.status in ('done', 'failed'): break.
+    """
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "job not found")
+    return JSONResponse(job)
+
+
+@app.get("/api/v1/help", response_class=HTMLResponse)
+def api_v1_help():
+    """Agent 自助文档. 返简明 markdown / 文本格式说明:
+        - 这服务是干啥的, 当前角色 (human/agent)
+        - 提交 / 轮询 / 取结果三步骤 + curl 示例
+        - 响应字段说明
+        - 常见错误 + 修法
+
+    Agent skill 里只需一句: "先 GET /api/v1/help 学会用法, 然后按文档跑".
+    更详细的 OpenAPI spec 在 /openapi.json.
+    """
+    role = SERVICE_ROLE
+    is_agent = role == "agent"
+    md = f"""# kernel evaluation — Agent Quick Start
+
+服务角色: **{role}** ({'API only, 网页表单上传被禁' if is_agent else '人 + API 都接'})
+完整 OpenAPI spec: GET /openapi.json (机器可读)
+Swagger UI:        GET /docs (人浏览)
+
+## 三步评测
+
+### Step 1. 提交一个算子
+POST /api/v1/submit  (multipart/form-data)
+  - files:     单个 .txt (文件名 = 算子名, 例 `rms_norm.txt` → op=rms_norm)
+{('  - alias:     **必填**, agent 标识 (例 "my_agent" / "team_X-exp")' if is_agent else '  - alias:     可选, 任务别名 (例 "team-A-round-3")')}
+  - device_id: 0-15, NPU 卡号
+
+curl -s -X POST {PUBLIC_BASE_URL}/api/v1/submit \\
+    -F "files=@/path/to/rms_norm.txt" \\
+    -F "device_id=3" \\
+    -F "alias=my_agent"
+
+响应 (HTTP 202):
+{{
+  "job_id":     "abc123def456",
+  "status_url": "/api/v1/jobs/abc123def456",
+  "result_url": "/api/v1/jobs/abc123def456/result",
+  "report_url": "/report/abc123def456"{(',' + chr(10) + '  "group_id":   "my_agent::rms_norm"  // alias::op_name 自动算' + chr(10) + '  "version":    0                       // 同 group 第几次, 自增') if is_agent else ''}
+}}
+
+### Step 2. 轮询状态
+GET /api/v1/jobs/<job_id>  →
+{{
+  "status":           "queued | running | done | failed",
+  "phase":            "queued | anti_hack | compiling | collecting | done | failed",
+  "anti_hack_pass":   N, "anti_hack_fail": N,
+  "compile_done":     N, "compile_total":  N,
+  ...
+}}
+(每 5-10 秒 poll, 直到 status in {{done, failed}})
+
+### Step 3. 取结果
+GET /api/v1/jobs/<job_id>/result  →
+{{
+  "job":    {{ ... 同 status ... }},
+  "result": {{
+    "ops": [{{
+      "op":        "<算子名>",
+      "verdict":   "passed | accuracy_fail | compile_fail | anti_hack_fail | eval_aborted",
+      "summary":   "<一句话原因>",
+      "violations": [...],          // anti-hack 违规列表 (anti_hack_fail 时非空)
+      "raw": {{                     // MKB 评测器原始输出
+        "compiled":         true|false,
+        "correctness":      true|false,
+        "performance":      {{...}}|null,
+        "compile_info":     "<C++ 编译错位, cpp:行号:列号: error ...>",
+        "correctness_info": "<精度/timeout 原因>"
+      }}
+    }}],
+    "summary": "X/Y ops passed",
+    "backend": "mkb | cann_bench"
+  }}
+}}
+
+## 算子 .txt 格式
+
+支持两种, **服务自动识别**, agent 选其一即可:
+
+- **MultiKernelBench / AscendCKernelBench** (6 字符串):
+  顶层赋值 6 个变量: project_json_src, host_tiling_src, host_operator_src,
+  kernel_src, python_bind_src, model_src
+
+- **CANN-Bench** (4 字符串):
+  顶层赋值 4 个变量: kernel_src, launch_h_src, plugin_src, cmake_src
+
+(算子名规则: `^[a-z][a-z0-9_]*$`)
+
+## 多轮迭代
+
+agent 每轮:
+1. 生成 .txt v_N
+2. POST /api/v1/submit (用同 alias + 同 op 文件)
+3. 轮询 → 拿 result
+4. 解析 violations / raw.compile_info / correctness_info → 喂下一轮 prompt
+5. 生成 v_{{N+1}} → 重复
+{('每轮共享 group_id (= alias::op_name), version 自增 (v0/v1/v2/...). /jobs 历史按版本展开.' if is_agent else '')}
+
+## 常见错误
+
+- 400 "算子名不合法":     文件名要 ^[a-z][a-z0-9_]*$
+- 400 "解析失败":         .txt exec 时报错, 检查 6/4 字符串顶层赋值
+- 400 "混传了多种格式":   一次提交只能全 mkb 或全 cann-bench
+{('- 400 "Agent 服务每次提交只允许 1 个 .txt": 多文件改成多次 POST' + chr(10) + '- 400 "Agent 服务必须指定 alias":         alias 字段必填' if is_agent else '')}
+- 425 "job not finished":  GET result 时 status 还没 done, 继续 poll
+
+## 帮助
+
+- 历史 + 报告 (浏览器调试): {PUBLIC_BASE_URL}/jobs
+- OpenAPI spec:               {PUBLIC_BASE_URL}/openapi.json
+- Swagger UI:                 {PUBLIC_BASE_URL}/docs
+"""
+    return HTMLResponse(content=md, media_type="text/plain; charset=utf-8")
+
+
+@app.get("/api/v1/jobs/{job_id}/result")
+def api_v1_job_result(job_id: str):
+    """status=done 后取完整 result.json (含每个 op verdict + violations + raw + 编译错位).
+
+    status 还没 done 时返 425 Too Early; 不存在返 404.
+    """
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "job not found")
+    if job.get("status") not in ("done", "failed"):
+        raise HTTPException(425, f"job not finished, current status={job.get('status')}, phase={job.get('phase')}")
+    job_dir = DATA_ROOT / "jobs" / job_id
+    result = report_render.load_result_json(job_dir)
+    if not result:
+        raise HTTPException(404, "result.json not found (worker may have crashed)")
+    return JSONResponse({"job": job, "result": result})
 
 
 @app.get("/report/{job_id}", response_class=HTMLResponse)

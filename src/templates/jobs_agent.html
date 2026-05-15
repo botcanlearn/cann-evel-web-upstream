@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Agent 历史 — kernel evaluation{% endblock %}
+{% block content %}
+<section>
+    <h2>Agent 提交历史</h2>
+    <p class="hint">每行 = agent 一次提交 (1 算子 1 版本). 同 agent 同算子的多次提交按 v0/v1/v2... 自动分版本.</p>
+    {% if not jobs %}
+        <p class="hint">还没有提交记录.</p>
+    {% else %}
+    <table class="jobs jobs-agent">
+        <thead>
+            <tr>
+                <th>提交时间</th>
+                <th>Agent (alias)</th>
+                <th>算子</th>
+                <th>版本</th>
+                <th>状态</th>
+                <th>编译</th>
+                <th>精度</th>
+                <th>性能 (ms)</th>
+                <th>NPU</th>
+                <th></th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for j in jobs %}
+            {% set v = j.verdict_info or {} %}
+            <tr>
+                <td><small>{{ j.created_at }}</small></td>
+                <td>{% if j.alias %}<strong>{{ j.alias }}</strong>{% else %}<span class="hint">—</span>{% endif %}</td>
+                <td><code>{{ j.op_name or "?" }}</code></td>
+                <td><span class="version-tag">v{{ j.version }}</span></td>
+                <td><span class="status status-{{ j.status }}">{{ j.status }}</span></td>
+
+                {# 编译 #}
+                <td>
+                {% if v.compiled is none %}<span class="hint">—</span>
+                {% elif v.compiled %}<span class="badge ok">✓</span>
+                {% else %}<span class="badge fail">✗</span>{% endif %}
+                </td>
+
+                {# 精度 #}
+                <td>
+                {% if v.correctness is none %}<span class="hint">—</span>
+                {% elif v.correctness %}<span class="badge ok">✓</span>
+                {% else %}<span class="badge fail">✗</span>
+                  {% if "Timeout" in v.summary %}<small class="hint">timeout</small>{% endif %}
+                {% endif %}
+                </td>
+
+                {# 性能 #}
+                <td>
+                {% if v.performance_ms is not none %}{{ "%.3f"|format(v.performance_ms) }}
+                {% else %}<span class="hint">—</span>{% endif %}
+                </td>
+
+                <td>{{ j.device_id }}</td>
+                <td>
+                    {% if j.status == 'done' %}
+                        <a href="/report/{{ j.id }}">报告</a>
+                    {% else %}
+                        <a href="/jobs/{{ j.id }}">查看</a>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+</section>
+{% endblock %}
