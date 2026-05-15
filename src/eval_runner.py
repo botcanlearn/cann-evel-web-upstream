@@ -89,18 +89,19 @@ def collect_artifacts_mkb(job_archive_dir: Path, mkb_out_dir: Path) -> None:
 def pack_artifacts(job_dir: Path) -> Optional[Path]:
     """Pack the full diagnostic bundle into job_dir/artifacts.tar.gz.
 
-    Contains: uploads/, eval_stdout.log, result.json, and artifacts/ subtree.
     Internal layout:
         bundle/
           uploads/<op>.txt × N     (用户原始上传)
-          eval_stdout.log          (评测脚本完整 stdout+stderr)
+          op_logs/<op>.log × N     (MKB 每算子单独日志, 含 Begin build / CANN error 栈)
+          eval_stdout.log          (主日志, BEGIN/END 横线 + summary)
           result.json              (聚合结果)
           artifacts/               (含 _compile_logs / _quarantine / csrc_ops / reports / mkb_run)
     """
     archive = job_dir / "artifacts"
     uploads = job_dir / "uploads"
+    op_logs = job_dir / "op_logs"
     has_anything = (
-        archive.is_dir() or uploads.is_dir()
+        archive.is_dir() or uploads.is_dir() or op_logs.is_dir()
         or (job_dir / "eval_stdout.log").is_file()
         or (job_dir / "result.json").is_file()
     )
@@ -112,6 +113,8 @@ def pack_artifacts(job_dir: Path) -> Optional[Path]:
     with tarfile.open(tar_path, "w:gz") as t:
         if uploads.is_dir():
             t.add(uploads, arcname="bundle/uploads")
+        if op_logs.is_dir():
+            t.add(op_logs, arcname="bundle/op_logs")
         for f in ("eval_stdout.log", "result.json"):
             p = job_dir / f
             if p.is_file():
@@ -313,37 +316,52 @@ def assemble_mkb(op_name: str, parts: Dict[str, str]) -> Path:
     return path
 
 
-def run_eval_mkb(device_id: int, categories: List[str], timeout: int = 1800) -> Dict:
-    """跑 MKB run_cc_static.sh. ASCEND_RT_VISIBLE_DEVICES=device_id."""
+def run_eval_mkb(
+    device_id: int,
+    categories: List[str],
+    ops: List[str],
+    op_log_dir: Path,
+    timeout: int = 1800,
+) -> Dict:
+    """跑 MKB run_cc_static.sh.
+
+    - `ops` 透传到 MKB 的 `--ops`, 让 evaluation.py 只跑用户实际上传的算子
+      (跳过同 category 内其它算子, 日志里不再出现 'Generated kernel file not found')
+    - `op_log_dir` 给 MKB 写 per-op 日志, MKB 侧用 OP_LOG_DIR 环境变量收到
+    - stdout 和 stderr 合并 (stderr=subprocess.STDOUT), 返回单字段 `output`
+    """
     if not categories:
-        return {"exit_code": 0, "stdout": "", "stderr": "no categories", "timed_out": False}
+        return {"exit_code": 0, "output": "no categories", "timed_out": False}
     cat_str = " ".join(categories)
-    # PYTHONUNBUFFERED=1 强制 evaluation.py 的 print 不缓冲, 这样即使被 SIGKILL
-    # 也能从 stdout 看到跑到了哪个 op, 排查崩溃位置.
+    ops_str = " ".join(ops) if ops else ""
+    op_log_dir.mkdir(parents=True, exist_ok=True)
+    # PYTHONUNBUFFERED=1 强制子进程的 logger 不缓冲, 这样即使被 SIGKILL
+    # 也能从 output 看到跑到了哪个 op.
     cmd_str = (
         f"source {CANN_SET_ENV} && "
         f"cd {MKB_REPO} && "
         f"PYTHONUNBUFFERED=1 "
         f"ASCEND_RT_VISIBLE_DEVICES={device_id} "
-        f"STRATEGY={MKB_STRATEGY} CATEGORIES='{cat_str}' RUNS=1 "
+        f"STRATEGY={MKB_STRATEGY} CATEGORIES='{cat_str}' OPS='{ops_str}' "
+        f"OP_LOG_DIR='{op_log_dir}' RUNS=1 "
         f"bash run_cc_static.sh"
     )
     try:
         proc = subprocess.run(
             ["bash", "-c", cmd_str],
-            capture_output=True, text=True, timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout,
         )
         return {
             "exit_code": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            "output": proc.stdout or "",
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as e:
+        merged = (e.stdout or "") + f"\n[TIMEOUT after {timeout}s]"
         return {
             "exit_code": -1,
-            "stdout": e.stdout or "",
-            "stderr": (e.stderr or "") + f"\n[TIMEOUT after {timeout}s]",
+            "output": merged,
             "timed_out": True,
         }
 
@@ -662,6 +680,7 @@ def _eval_mkb(job_id: str, parsed: list, archive: Path, device_id: int, timeout:
 
     db.update_progress(job_id, phase="compiling", compile_total=len(laid_ops), compile_done=0)
 
+    op_log_dir = job_dir / "op_logs"
     if laid_ops:
         reset_workspace_mkb(laid_ops)
         for op_name in laid_ops:
@@ -679,22 +698,24 @@ def _eval_mkb(job_id: str, parsed: list, archive: Path, device_id: int, timeout:
         )
         watcher.start()
         try:
-            eval_result = run_eval_mkb(device_id=device_id, categories=categories, timeout=timeout)
+            eval_result = run_eval_mkb(
+                device_id=device_id, categories=categories,
+                ops=laid_ops, op_log_dir=op_log_dir, timeout=timeout,
+            )
         finally:
             stop_event.set()
             watcher.join(timeout=5)
 
         collect_artifacts_mkb(archive, _mkb_out_dir())
     else:
-        eval_result = {"exit_code": None, "stdout": "", "stderr": "no op passed anti-hack or in MKB dataset", "timed_out": False}
+        eval_result = {"exit_code": None, "output": "no op passed anti-hack or in MKB dataset", "timed_out": False}
         categories = []
 
     db.update_progress(job_id, phase="collecting")
 
-    if eval_result.get("stdout") or eval_result.get("stderr"):
+    if eval_result.get("output"):
         (job_dir / "eval_stdout.log").write_text(
-            (eval_result.get("stdout") or "") + "\n--- stderr ---\n" + (eval_result.get("stderr") or ""),
-            errors="replace",
+            eval_result.get("output") or "", errors="replace",
         )
     # pack_artifacts moved to worker.py (after result.json is saved)
 
@@ -725,20 +746,32 @@ def _eval_mkb(job_id: str, parsed: list, archive: Path, device_id: int, timeout:
                            "summary": "MKB 评测未产生该 op 的结果 (脚本可能崩了)",
                            "case_pass": 0, "case_total": 0})
             continue
-        # MKB result_item: {compiled, correctness, performance, correctness_info?}
-        if not rec.get("compiled"):
-            per_op.append({**common, "verdict": "compile_fail",
-                           "summary": rec.get("correctness_info") or "compile 失败",
-                           "raw": rec, "case_pass": 0, "case_total": 1})
-        elif not rec.get("correctness"):
-            per_op.append({**common, "verdict": "accuracy_fail",
-                           "summary": rec.get("correctness_info") or "accuracy 不通过",
-                           "raw": rec, "case_pass": 0, "case_total": 1})
-        else:
+        # MKB result_item 现在带 failure_stage / log_path / duration_sec, 用 stage 派生 verdict
+        if rec.get("correctness"):
             perf = rec.get("performance")
             per_op.append({**common, "verdict": "passed",
                            "summary": f"通过 (perf={perf})",
                            "raw": rec, "case_pass": 1, "case_total": 1})
+            continue
+        stage = rec.get("failure_stage")
+        info = rec.get("correctness_info") or rec.get("compile_info") or ""
+        verdict_map = {
+            "compile_error":   ("compile_fail",  info or "编译失败"),
+            "runtime_error":   ("runtime_fail",  info or "kernel 运行时错误"),
+            "precision_error": ("accuracy_fail", info or "精度不达标"),
+            "timeout":         ("timeout_fail",  info or "评测超时"),
+            "segfault":        ("runtime_fail",  "段错误 (SIGSEGV)"),
+            "runner_crash":    ("eval_aborted",  info or "评测进程异常退出"),
+            "fatal_config":    ("eval_aborted",  info or "评测器配置错误"),
+        }
+        verdict, summary = verdict_map.get(
+            stage,
+            # 兜底: 没 failure_stage 但 correctness=False — 老 result.json 或边界 case
+            ("accuracy_fail" if rec.get("compiled") else "compile_fail",
+             info or "精度不通过"),
+        )
+        per_op.append({**common, "verdict": verdict, "summary": summary,
+                       "raw": rec, "case_pass": 0, "case_total": 1})
 
     passed = sum(1 for o in per_op if o["verdict"] == "passed")
     return {

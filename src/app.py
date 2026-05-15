@@ -356,21 +356,33 @@ GET /api/v1/jobs/<job_id>/result  →
   "result": {{
     "ops": [{{
       "op":        "<算子名>",
-      "verdict":   "passed | accuracy_fail | compile_fail | anti_hack_fail | eval_aborted",
+      "verdict":   "passed | accuracy_fail | compile_fail | runtime_fail | timeout_fail | anti_hack_fail | eval_aborted",
       "summary":   "<一句话原因>",
       "violations": [...],          // anti-hack 违规列表 (anti_hack_fail 时非空)
+      "log_url":   "/api/v1/jobs/<job_id>/logs/<op>",   // 详细日志 (见 Step 4)
       "raw": {{                     // MKB 评测器原始输出
         "compiled":         true|false,
         "correctness":      true|false,
         "performance":      {{...}}|null,
         "compile_info":     "<C++ 编译错位, cpp:行号:列号: error ...>",
-        "correctness_info": "<精度/timeout 原因>"
+        "correctness_info": "<精度/timeout 原因>",
+        "failure_stage":    "compile_error | runtime_error | precision_error | timeout | segfault | runner_crash | fatal_config | null",
+        "duration_sec":     12.34,
+        "log_path":         "op_logs/<op>.log"
       }}
     }}],
     "summary": "X/Y ops passed",
     "backend": "mkb | cann_bench"
   }}
 }}
+
+### Step 4. (可选) 拉单算子详细日志
+GET /api/v1/jobs/<job_id>/logs/<op>  →  text/plain
+内容: 该算子的 [BEGIN]/[END] 段内子进程合并输出, 含
+  - msopgen / build.sh / Deploy / pybind 各阶段 [ts] [INFO]/[ERROR] 行
+  - torch_npu warning, CANN 运行时错误栈 (合并自 stderr)
+失败诊断时直接喂给 LLM 分析。同一 alias 多次提交 (group_id::op 相同)
+得到不同 job_id, 每个 job_id 各自独立的 log URL — 可横向对比多版本。
 
 ## 算子 .txt 格式
 
@@ -412,9 +424,16 @@ agent 每轮:
     return HTMLResponse(content=md, media_type="text/plain; charset=utf-8")
 
 
+# 校验单算子名 (用于 /api/v1/jobs/{job_id}/logs/{op} 的路径段)
+# MKB / cann-bench 双方约定算子名都满足 ^[a-z][a-z0-9_]*$
+import re as _re
+_OP_NAME_RE = _re.compile(r"^[a-z][a-z0-9_]*$")
+
+
 @app.get("/api/v1/jobs/{job_id}/result")
 def api_v1_job_result(job_id: str):
-    """status=done 后取完整 result.json (含每个 op verdict + violations + raw + 编译错位).
+    """status=done 后取完整 result.json (含每个 op verdict + violations + raw + 编译错位
+    + log_url 指向 per-op 详细日志).
 
     status 还没 done 时返 425 Too Early; 不存在返 404.
     """
@@ -427,7 +446,27 @@ def api_v1_job_result(job_id: str):
     result = report_render.load_result_json(job_dir)
     if not result:
         raise HTTPException(404, "result.json not found (worker may have crashed)")
+    # 给每个 op 注入 log_url. raw.log_path 由 MKB 在 result_item 里写, 形如
+    # "op_logs/<op>.log". 数据层只存相对路径, URL 在响应渲染时拼.
+    for op in (result.get("ops") or []):
+        raw = op.get("raw") or {}
+        if raw.get("log_path") and _OP_NAME_RE.match(op.get("op", "")):
+            op["log_url"] = f"/api/v1/jobs/{job_id}/logs/{op['op']}"
     return JSONResponse({"job": job, "result": result})
+
+
+@app.get("/api/v1/jobs/{job_id}/logs/{op}")
+def api_v1_op_log(job_id: str, op: str):
+    """获取单算子的详细日志 (text/plain, 含 Begin build/Deploy/Pybind 输出 +
+    CANN 运行时错误栈). 通过同 group 不同 job_id 可以对比同算子多个 LLM
+    实现的日志, 见 /api/v1/help。
+    """
+    if not _OP_NAME_RE.match(op):
+        raise HTTPException(400, "invalid op name")
+    target = DATA_ROOT / "jobs" / job_id / "op_logs" / f"{op}.log"
+    if not target.is_file():
+        raise HTTPException(404, f"log not found for op '{op}' in job '{job_id}'")
+    return FileResponse(str(target), media_type="text/plain")
 
 
 @app.get("/report/{job_id}", response_class=HTMLResponse)

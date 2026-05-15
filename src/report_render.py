@@ -12,8 +12,10 @@ from typing import Dict
 
 VERDICT_BADGE = {
     "passed":          ("✅", "ok",   "通过"),
-    "accuracy_fail":   ("❌", "fail", "精度失败"),
+    "accuracy_fail":   ("❌", "fail", "精度不达标"),
     "compile_fail":    ("❌", "fail", "编译失败"),
+    "runtime_fail":    ("❌", "fail", "运行时错误"),
+    "timeout_fail":    ("⏱️", "fail", "评测超时"),
     "anti_hack_fail":  ("🛑", "fail", "未通过 anti-hack 校验"),
     "eval_aborted":    ("⚠️", "warn", "评测中断"),
     "unknown":         ("❓", "warn", "未知状态"),
@@ -32,11 +34,17 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
     summary = result.get("summary", "")
     eval_meta = result.get("eval", {})
 
-    # decorate per-op with badge + backend badge
+    # decorate per-op with badge + backend badge + per-op log link
     decorated = []
     for o in ops:
         badge, css_cls, label = VERDICT_BADGE.get(o.get("verdict", "unknown"), VERDICT_BADGE["unknown"])
         bcss, blabel = BACKEND_BADGE.get(o.get("backend", "unknown"), BACKEND_BADGE["unknown"])
+        # 如果 MKB 评测时给了 log_path (raw.log_path), 暴露详细日志链接
+        raw = o.get("raw") or {}
+        log_url = None
+        log_rel = raw.get("log_path")
+        if log_rel:
+            log_url = f"/download/{job_id}/{log_rel}"
         decorated.append({
             **o,
             "badge": badge,
@@ -44,6 +52,9 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
             "verdict_label": label,
             "backend_css": bcss,
             "backend_label": blabel,
+            "duration_sec": raw.get("duration_sec"),
+            "failure_stage": raw.get("failure_stage"),
+            "log_url": log_url,
         })
 
     # available downloads — 精简列表, 用户上传的 .txt 和每个失败 op 的源码都打进
@@ -89,21 +100,23 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
             rel = f"artifacts/reports/{jsons[0].name}"
             eval_json_url = f"/download/{job_id}/{rel}"
 
-    # crash excerpt if eval aborted
+    # crash excerpt if eval aborted — mkb backend now returns merged `output`,
+    # cann_bench backend still returns `stdout`
     crash_excerpt = None
     if any(o["verdict"] == "eval_aborted" for o in decorated):
-        stdout = eval_meta.get("stdout", "")
-        # last 30 lines; user can download full
-        lines = stdout.rstrip().splitlines()
+        stream = eval_meta.get("output") or eval_meta.get("stdout") or ""
+        lines = stream.rstrip().splitlines()
         crash_excerpt = "\n".join(lines[-30:])
 
     passed_n = sum(1 for o in decorated if o["verdict"] == "passed")
     anti_hack_fail_n = sum(1 for o in decorated if o["verdict"] == "anti_hack_fail")
     compile_fail_n  = sum(1 for o in decorated if o["verdict"] == "compile_fail")
     accuracy_fail_n = sum(1 for o in decorated if o["verdict"] == "accuracy_fail")
+    runtime_fail_n  = sum(1 for o in decorated if o["verdict"] == "runtime_fail")
+    timeout_fail_n  = sum(1 for o in decorated if o["verdict"] == "timeout_fail")
     aborted_n       = sum(1 for o in decorated if o["verdict"] == "eval_aborted")
-    # 兼容旧字段名 (老模板用 failed_n; 改完 template 后可删)
-    failed_n = anti_hack_fail_n + compile_fail_n + accuracy_fail_n
+    failed_n = (anti_hack_fail_n + compile_fail_n + accuracy_fail_n
+                + runtime_fail_n + timeout_fail_n)
 
     backend = result.get("backend", "unknown")
     bcss, blabel = BACKEND_BADGE.get(backend, BACKEND_BADGE["unknown"])
@@ -114,6 +127,8 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
         "anti_hack_fail_n": anti_hack_fail_n,
         "compile_fail_n": compile_fail_n,
         "accuracy_fail_n": accuracy_fail_n,
+        "runtime_fail_n": runtime_fail_n,
+        "timeout_fail_n": timeout_fail_n,
         "failed_n": failed_n,
         "aborted_n": aborted_n,
         "total_n": len(decorated),

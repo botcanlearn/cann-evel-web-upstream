@@ -12,7 +12,9 @@
         <span class="badge ok">✅ 通过 {{ passed_n }}</span>
         {% if anti_hack_fail_n %}<span class="badge fail">🛑 Anti-hack 失败 {{ anti_hack_fail_n }}</span>{% endif %}
         {% if compile_fail_n %}<span class="badge fail">❌ 编译失败 {{ compile_fail_n }}</span>{% endif %}
-        {% if accuracy_fail_n %}<span class="badge fail">❌ 精度失败 {{ accuracy_fail_n }}</span>{% endif %}
+        {% if runtime_fail_n %}<span class="badge fail">❌ 运行时错误 {{ runtime_fail_n }}</span>{% endif %}
+        {% if accuracy_fail_n %}<span class="badge fail">❌ 精度不达标 {{ accuracy_fail_n }}</span>{% endif %}
+        {% if timeout_fail_n %}<span class="badge fail">⏱️ 评测超时 {{ timeout_fail_n }}</span>{% endif %}
         {% if aborted_n %}<span class="badge warn">⚠️ 评测中断 {{ aborted_n }}</span>{% endif %}
         <span class="total">总计 {{ total_n }} 个算子</span>
     </div>
@@ -36,6 +38,7 @@
             <span class="badge {{ op.backend_css }}">{{ op.backend_label }}</span>
             <code>{{ op.op }}</code>
             <span class="verdict">{{ op.verdict_label }}</span>
+            {% if op.duration_sec is not none %}<small class="hint">{{ "%.2f"|format(op.duration_sec) }}s</small>{% endif %}
             <span class="op-summary">{{ op.summary }}</span>
         </summary>
         <div class="op-body">
@@ -58,6 +61,9 @@
             {% endif %}
             {% if op.case_total %}
             <p class="hint">case 通过率: {{ op.case_pass }}/{{ op.case_total }}</p>
+            {% endif %}
+            {% if op.log_url %}
+            <p class="hint">详细日志: <a href="{{ op.log_url }}">📄 {{ op.op }}.log</a> (含 Begin build / Pybind / CANN 错误栈)</p>
             {% endif %}
             {% if op.raw %}
             <details class="hint">
