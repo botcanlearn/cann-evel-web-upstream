@@ -152,6 +152,16 @@ def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
     return base
 
 
+def _decode_proc_output(data) -> str:
+    # subprocess.TimeoutExpired.stdout/stderr 即便 Popen 设了 text=True 也可能是 bytes —
+    # CPython 在超时分支不做 newline / encoding 转换. 统一解码避免下游字符串拼接 TypeError.
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
 def run_eval_cb(device_id: int, case_id: Optional[int] = 1, timeout: int = 1800) -> Dict:
     cmd_str = (
         f"source {CANN_SET_ENV} && "
@@ -177,8 +187,8 @@ def run_eval_cb(device_id: int, case_id: Optional[int] = 1, timeout: int = 1800)
     except subprocess.TimeoutExpired as e:
         return {
             "exit_code": -1,
-            "stdout": e.stdout or "",
-            "stderr": (e.stderr or "") + f"\n[TIMEOUT after {timeout}s]",
+            "stdout": _decode_proc_output(e.stdout),
+            "stderr": _decode_proc_output(e.stderr) + f"\n[TIMEOUT after {timeout}s]",
             "timed_out": True,
         }
 
@@ -358,7 +368,7 @@ def run_eval_mkb(
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as e:
-        merged = (e.stdout or "") + f"\n[TIMEOUT after {timeout}s]"
+        merged = _decode_proc_output(e.stdout) + f"\n[TIMEOUT after {timeout}s]"
         return {
             "exit_code": -1,
             "output": merged,
