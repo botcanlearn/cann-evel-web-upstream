@@ -10,8 +10,9 @@
 ## 这是什么
 
 一个 **薄 web 调度层**, 把 LLM/agent 生成的 AscendC 算子 .txt 接收, delegation 给:
-- **AKB** (`AscendCKernelBench` 仓): anti-hack 规则 + 编译评测 (6-string 格式)
-- **cann-bench** 仓: 编译评测 (4-string 格式)
+- **AKB** (`AscendCKernelBench` 仓): anti-hack 规则 (subprocess 调) + 编译评测 (6-string 格式)
+- **cann-bench** 仓: 编译评测 (4-string 格式). 不做 web-side anti-hack, 由 cann-bench 自己的
+  build + APIGuard + accuracy_eval 兜底.
 
 我们**不重写规则**, **不写编译器**, **不维护算子 reference**, 只做:
 1. HTTP 接收 / 落盘 / 持久化
@@ -34,7 +35,7 @@ cann-eval-web/
 │   ├── app.py                       # FastAPI 路由 (HTML + JSON API). 入口
 │   ├── db.py                        # SQLite jobs 表 + 进度 + group/version
 │   ├── eval_runner.py               # build/eval/collect 全流程, _eval_cann_bench / _eval_mkb 双后端
-│   ├── anti_hack.py                 # parse_txt + format detect; cann-bench 内嵌规则; AKB subprocess 包装
+│   ├── anti_hack.py                 # parse_txt + format detect; AKB subprocess 包装 (cann-bench 不在 web 校验)
 │   ├── worker.py                    # 后台 daemon thread, 从 db 队列 pop job
 │   ├── report_render.py             # result.json → 模板 context (verdict 徽章 / 下载链接)
 │   ├── static/style.css             # 蓝/紫双主题, 进度条, 徽章
@@ -69,9 +70,11 @@ eval_runner.evaluate_submission(job_id, device_id, ...)
    │
    ├─ Phase 2: 按 format 分发
    │     ┌─ cann-bench: _eval_cann_bench
-   │     │     anti_hack.validate_cann_bench (web 内嵌 regex)
+   │     │     (无 web-side anti_hack; parse 失败直接走 anti_hack_fail verdict)
    │     │     assemble_cb → cann-bench/.../csrc/ops/<op>/
    │     │     run_eval_cb → bash scripts/run_evaluation.sh
+   │     │     verdict 用 cann-bench 报告的 compilation_error / subprocess_failure_reason
+   │     │     / cases[].status / cases[].error_msg 派生
    │     └─ mkb (AKB): _eval_mkb
    │           anti_hack.validate_mkb_via_akb (subprocess 调 AKB tools/check_hack.py --json-output)
    │           assemble_mkb → AKB/output/.../<op>.txt
@@ -99,10 +102,16 @@ db.update_status(status="done", phase="done")
 - **代码**: `anti_hack.validate_mkb_via_akb()` shell out 到 `python tools/check_hack.py --json-output <out>`
 - **AKB 改规则**: web 不动 (subprocess 自动拿新), 但要确认 AKB `tools/check_hack.py` 还接受 `--json-output`
 
-### 2. cann-bench 规则**还**在 web 内嵌 (临时)
-- **为什么**: cann-bench 仓暂时没等价的 check 脚本
-- **代码**: `anti_hack.validate_cann_bench()` 全 regex 校验
-- 等 cann-bench 仓加 check 脚本后, 也走 subprocess delegation
+### 2. cann-bench 不做 web-side anti-hack
+- **为什么**: cann-bench 仓的 anti-hack 规则源是 `agent_gen/prompt_generators/prompt_utils.py`
+  里的 `ANTI_HACK_RULES` 文字(给 prompt 用), 没有可执行 verifier。web 不复刻 regex。
+- **实际兜底**: 由 cann-bench 自己的 (a) bisheng/g++ build (违反 anti-hack 的写法基本会编译挂)
+  + (b) `kernel_eval/security/api_guard.py` 运行时 timing API 防篡改 + (c)
+  `accuracy_eval` 的 output type/shape/dtype 检查 来抓 hack
+- parse 失败 (.txt exec 错/缺变量/类型错) 仍走 `anti_hack_fail` verdict, 保持对外 API
+  跟 MKB 对齐
+- 想加 web-side 校验需要先在 cann-bench 仓加 `tools/check_hack.py --json-output`,
+  再仿 AKB subprocess delegation 接进来
 
 ### 3. 单 worker daemon thread + FIFO 队列
 - **为什么**: NPU + cann-bench/AKB 工作区共享, 不可重入. 多 worker 会写文件 race
@@ -220,7 +229,9 @@ for t in ['base.html', 'upload.html', 'upload_agent.html', 'jobs.html', 'jobs_ag
 
 ## 路线图候选 (TODO, 仅作参考)
 
-- cann-bench 加等价 check 脚本, web 删内嵌规则也走 subprocess
+- (可选) cann-bench 仓加 `tools/check_hack.py` 把 `ANTI_HACK_RULES` 文字做成可执行
+  verifier, web 再走 subprocess delegation (跟 AKB 对称). 当前选择不做, 让 cann-bench
+  build/runtime guard 兜底.
 - 数据自动清理 (N 天前的 jobs 转归档, 释放磁盘)
 - `/api/v1/groups/<group_id>` 列出 agent 同 group 的所有 version
 - 性能指标 (perf) 加可视化趋势 (agent 多版本 vs baseline)

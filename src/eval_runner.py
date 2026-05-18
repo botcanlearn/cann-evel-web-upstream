@@ -152,7 +152,17 @@ def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
     return base
 
 
-def run_eval_cb(device_id: int, case_id: Optional[int] = 1, timeout: int = 1800) -> Dict:
+def _decode_proc_output(data) -> str:
+    # subprocess.TimeoutExpired.stdout/stderr 即便 Popen 设了 text=True 也可能是 bytes —
+    # CPython 在超时分支不做 newline / encoding 转换. 统一解码避免下游字符串拼接 TypeError.
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def run_eval_cb(device_id: int, case_id: Optional[int] = None, timeout: int = 1800) -> Dict:
     cmd_str = (
         f"source {CANN_SET_ENV} && "
         f"cd {CANN_BENCH_REPO} && "
@@ -177,13 +187,23 @@ def run_eval_cb(device_id: int, case_id: Optional[int] = 1, timeout: int = 1800)
     except subprocess.TimeoutExpired as e:
         return {
             "exit_code": -1,
-            "stdout": e.stdout or "",
-            "stderr": (e.stderr or "") + f"\n[TIMEOUT after {timeout}s]",
+            "stdout": _decode_proc_output(e.stdout),
+            "stderr": _decode_proc_output(e.stderr) + f"\n[TIMEOUT after {timeout}s]",
             "timed_out": True,
         }
 
 
 def parse_eval_reports_cb(job_archive_dir: Path) -> List[Dict]:
+    """读 cann-bench reports/eval_*.json 的 operators[].
+
+    每条 op 报告 (OperatorReport.to_dict):
+      operator: PascalCase 名 (proto.yaml 的 name)
+      rel_path: 'level3/adaptive_avg_pool_3d' — 末段就是 op_name (snake_case)
+      compilation_error: str | None
+      subprocess_failure_reason: str | None
+      total_cases / passed_cases / failed_cases / pass_rate / score
+      cases: [{operator, case_id, status: success|failed|skipped, error_msg, accuracy, ...}]
+    """
     reports_dir = job_archive_dir / "reports"
     if not reports_dir.is_dir():
         return []
@@ -358,7 +378,7 @@ def run_eval_mkb(
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as e:
-        merged = (e.stdout or "") + f"\n[TIMEOUT after {timeout}s]"
+        merged = _decode_proc_output(e.stdout) + f"\n[TIMEOUT after {timeout}s]"
         return {
             "exit_code": -1,
             "output": merged,
@@ -456,7 +476,7 @@ def _watch_mkb_progress(
 def evaluate_submission(
     job_id: str,
     device_id: Optional[int] = None,
-    case_id: Optional[int] = 1,
+    case_id: Optional[int] = None,
     timeout: int = 1800,
 ) -> Dict:
     if device_id is None:
@@ -480,9 +500,10 @@ def evaluate_submission(
         }
 
     # Phase 1: parse + format detect.
-    # 各 backend 自己跑 anti_hack: cann_bench 在 _eval_cann_bench 内调 web 内嵌规则,
-    # mkb 在 _eval_mkb 内 subprocess 调 AKB check_hack. anti_hack_pass/fail 计数
-    # 也在各 backend 里写, 不在这里统一.
+    # cann_bench: 不做源码级 anti_hack 校验, 由 cann-bench 仓自己 build/runtime 兜底,
+    #             parse 失败 → anti_hack_fail verdict (保持对外 API).
+    # mkb       : 在 _eval_mkb 内 subprocess 调 AKB check_hack 做静态校验.
+    # 各 backend 自己写 anti_hack_pass/fail 计数 (cann_bench 写 parse_pass/fail).
     db.update_progress(job_id, phase="anti_hack")
     parsed: List[Tuple[str, Dict[str, str], str, list, Optional[str]]] = []
     # tuple: (op_name, parts, fmt, violations(asdict list, 此时只填 parse err 的; backend 会补全), parse_error)
@@ -538,25 +559,26 @@ def _eval_cann_bench(
     case_id: Optional[int],
     timeout: int,
 ) -> Dict:
-    job_dir = DATA_ROOT / "jobs" / job_id
-    # cann_bench anti_hack (web 内嵌规则, 还没迁出去): 跑每个 op 的 validate_cann_bench
-    # 把 vlist 写回 parsed (in-place), 后面汇总时复用
-    for idx, (op_name, parts, fmt, _, parse_err) in enumerate(parsed):
-        if parse_err:
-            continue   # 已有 parse error, vlist 保持空
-        vlist = anti_hack.validate_cann_bench(parts, op_name)
-        parsed[idx] = (op_name, parts, fmt, [asdict(v) for v in vlist], parse_err)
+    """cann-bench backend.
 
-    ah_pass = sum(
-        1 for op, parts, fmt, vlist, perr in parsed
-        if (not perr) and (not anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]))
-    )
-    db.update_progress(job_id, anti_hack_pass=ah_pass, anti_hack_fail=len(parsed) - ah_pass)
+    web 不做任何源码级 anti-hack 校验, 直接把 parse 成功的 op 摆到工程里, 交给
+    cann-bench 仓自己的 build (bisheng 编译挂 → compile_fail) + APIGuard 运行时
+    timing API 防篡改 + accuracy_eval 的 output type/shape/dtype 检查 来兜底.
+    parse 失败的 op (.txt exec/缺变量/类型错) 仍走 anti_hack_fail verdict, 保持
+    跟 MKB 一致的对外 API.
+    """
+    job_dir = DATA_ROOT / "jobs" / job_id
+
+    # parse_pass / parse_fail 计数; 复用 anti_hack_* 字段给 UI 显示, 语义对 cann-bench
+    # 实际是"格式解析", 但 phase 一两秒就过, 用户视角差异可忽略.
+    parse_pass = sum(1 for _, _, _, _, perr in parsed if not perr)
+    db.update_progress(job_id, anti_hack_pass=parse_pass,
+                       anti_hack_fail=len(parsed) - parse_pass)
 
     reset_workspace_cb()
     laid_ops: List[str] = []
-    for op_name, parts, fmt, vlist, parse_err in parsed:
-        if parse_err or anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
+    for op_name, parts, _fmt, _vlist, parse_err in parsed:
+        if parse_err:
             continue
         assemble_cb(op_name, parts)
         laid_ops.append(op_name)
@@ -569,7 +591,7 @@ def _eval_cann_bench(
         db.update_progress(job_id, compile_done=len(laid_ops))
         collect_artifacts_cb(archive)
     else:
-        eval_result = {"exit_code": None, "stdout": "", "stderr": "no op passed anti-hack", "timed_out": False}
+        eval_result = {"exit_code": None, "stdout": "", "stderr": "no parseable .txt", "timed_out": False}
     db.update_progress(job_id, phase="collecting")
 
     if eval_result.get("stdout") or eval_result.get("stderr"):
@@ -579,54 +601,101 @@ def _eval_cann_bench(
         )
     # pack_artifacts moved to worker.py (after result.json is saved)
 
-    op_results = parse_eval_reports_cb(archive)
-    compile_errors = parse_compile_errors_cb(archive)
+    op_reports = parse_eval_reports_cb(archive)
+    compile_errors_log = parse_compile_errors_cb(archive)
     csrc_dirs = {p.name for p in (archive / "csrc_ops").iterdir() if p.is_dir()} \
         if (archive / "csrc_ops").is_dir() else set()
     quarantine_dirs = {p.name for p in (archive / "_quarantine").iterdir() if p.is_dir()} \
         if (archive / "_quarantine").is_dir() else set()
-    by_name_eval = {
-        r.get("operator", r.get("name", "")).lower(): r
-        for r in op_results if isinstance(r, dict)
-    }
+
+    # 用 rel_path 末段 (snake_case dir name) 当 key — 跟上传 .txt 文件名 stem 一致.
+    # 兜底 fallback: PascalCase operator 字段 lower 化, 以及去下划线 lower 化, 兼容老报告.
+    by_op_key: Dict[str, Dict] = {}
+    for r in op_reports:
+        if not isinstance(r, dict):
+            continue
+        rel_path = r.get("rel_path") or ""
+        keys = set()
+        if rel_path:
+            keys.add(rel_path.rsplit("/", 1)[-1])
+        op_field = (r.get("operator") or r.get("name") or "").lower()
+        if op_field:
+            keys.add(op_field)
+            keys.add(op_field.replace("_", ""))
+        for k in keys:
+            by_op_key.setdefault(k, r)
+
+    def _lookup(op_name: str) -> Optional[Dict]:
+        return (by_op_key.get(op_name)
+                or by_op_key.get(op_name.lower())
+                or by_op_key.get(op_name.replace("_", "").lower()))
 
     per_op = []
-    for op_name, parts, fmt, vlist, parse_err in parsed:
-        common = {"op": op_name, "backend": "cann_bench", "violations": vlist}
+    for op_name, _parts, _fmt, _vlist, parse_err in parsed:
+        common = {"op": op_name, "backend": "cann_bench", "violations": []}
         if parse_err:
             per_op.append({**common, "verdict": "anti_hack_fail",
                            "summary": f"parse error: {parse_err}",
                            "case_pass": 0, "case_total": 0})
             continue
-        if anti_hack.has_blocking_error([anti_hack.Violation(**v) for v in vlist]):
-            err_n = sum(1 for v in vlist if v["severity"] == "error")
-            per_op.append({**common, "verdict": "anti_hack_fail",
-                           "summary": f"未通过 anti-hack ({err_n} 条 error)",
-                           "case_pass": 0, "case_total": 0})
+
+        rec = _lookup(op_name)
+        if rec:
+            # 优先用 cann-bench 报告里的结构化诊断字段
+            subproc_fail = rec.get("subprocess_failure_reason")
+            compile_err = rec.get("compilation_error")
+            if compile_err:
+                ctx = extract_error_context_cb(archive, op_name)
+                per_op.append({**common, "verdict": "compile_fail",
+                               "summary": str(compile_err)[:200],
+                               "context": ctx, "raw": rec,
+                               "case_pass": 0, "case_total": 0})
+                continue
+            if subproc_fail:
+                per_op.append({**common, "verdict": "eval_aborted",
+                               "summary": str(subproc_fail)[:200], "raw": rec,
+                               "case_pass": 0, "case_total": 0})
+                continue
+            cases = rec.get("cases") or []
+            passed_n = sum(1 for c in cases if c.get("status") == "success")
+            total_n = len(cases)
+            if total_n == 0:
+                per_op.append({**common, "verdict": "eval_aborted",
+                               "summary": "评测器未返回 case", "raw": rec,
+                               "case_pass": 0, "case_total": 0})
+            elif passed_n == total_n:
+                per_op.append({**common, "verdict": "passed",
+                               "summary": f"{passed_n}/{total_n} cases passed", "raw": rec,
+                               "case_pass": passed_n, "case_total": total_n})
+            else:
+                # 找一条 failed case 的 error_msg 当 summary
+                err_msg = next(
+                    (c.get("error_msg") for c in cases
+                     if c.get("status") == "failed" and c.get("error_msg")),
+                    "",
+                )
+                per_op.append({**common, "verdict": "accuracy_fail",
+                               "summary": (err_msg[:200] if err_msg
+                                           else f"{passed_n}/{total_n} cases passed"),
+                               "raw": rec,
+                               "case_pass": passed_n, "case_total": total_n})
             continue
+
+        # 报告里没找到 — 用目录推断 (cann-bench 编译挂掉、整个评测中断的情况)
         if op_name in quarantine_dirs:
-            err = compile_errors.get(op_name, "compile failed")
+            err = compile_errors_log.get(op_name, "compile failed")
             ctx = extract_error_context_cb(archive, op_name)
             per_op.append({**common, "verdict": "compile_fail",
                            "summary": err, "context": ctx,
                            "case_pass": 0, "case_total": 0})
         elif op_name in csrc_dirs:
-            rec = by_name_eval.get(op_name.lower()) or by_name_eval.get(op_name.replace("_", "").lower())
-            if rec:
-                cases = rec.get("cases") or []
-                p = sum(1 for c in cases if c.get("passed"))
-                t = len(cases)
-                v = "passed" if p == t and t > 0 else "accuracy_fail"
-                per_op.append({**common, "verdict": v, "case_pass": p, "case_total": t,
-                               "summary": f"{p}/{t} cases passed", "raw": rec})
-            else:
-                hint = ""
-                m = re.search(r"RuntimeError:[^\n]+", eval_result.get("stdout", ""))
-                if m:
-                    hint = m.group(0)[:200]
-                per_op.append({**common, "verdict": "eval_aborted",
-                               "summary": hint or "compiled but no eval result",
-                               "case_pass": 0, "case_total": 0})
+            hint = ""
+            m = re.search(r"RuntimeError:[^\n]+", eval_result.get("stdout", ""))
+            if m:
+                hint = m.group(0)[:200]
+            per_op.append({**common, "verdict": "eval_aborted",
+                           "summary": hint or "compiled but no eval result",
+                           "case_pass": 0, "case_total": 0})
         else:
             per_op.append({**common, "verdict": "unknown",
                            "summary": "op disappeared (neither built nor quarantined)",

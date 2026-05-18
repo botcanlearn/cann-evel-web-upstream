@@ -39,7 +39,7 @@ def _process_job(job: dict) -> None:
         result = eval_runner.evaluate_submission(
             job_id=job_id,
             device_id=int(job.get("device_id") or 0),
-            case_id=1,
+            case_id=None,  # cann-bench: 跑所有 case; MKB 路径不看这字段
             timeout=JOB_TIMEOUT_SEC,
         )
         report_render.save_result_json(job_dir, result)

@@ -1,18 +1,20 @@
 """Anti-hack 静态校验.
 
-设计原则 (v7):
+设计原则 (v8):
 - web 只做 **format detection** (cann-bench 4-string vs MKB/AKB 6-string)
-- cann-bench 规则: web 内嵌 (源码在这文件里), 因为 cann-bench 仓暂时没 check 脚本
-- AKB (= MKB 改名) 规则: **不在 web 内嵌**, 通过 subprocess 调 AKB 仓自己的
-  `tools/check_hack.py --json-output <out>`. AKB 是规则 source of truth,
-  web 不复制规则
-- AKB 不可用 (路径不在 / py 不能 import torch / etc.) 时, 退化到一个最小内嵌的
-  形态 check (4 字符串非空), 至少 web 不挂
+- cann-bench: **不做 web-side 校验**. 由 cann-bench 仓自己的 build 阶段(bisheng
+  编译挂 → compile_fail)、APIGuard 运行时 timing API 防篡改、accuracy_eval
+  output type/shape/dtype 检查 来兜底. 规则源头 (`agent_gen/prompt_generators/
+  prompt_utils.py:ANTI_HACK_RULES`) 是给 prompt 用的文字, 没有可执行 verifier,
+  所以 web 不再尝试复刻成 regex.
+- AKB (= MKB 改名): **不在 web 内嵌**, 通过 subprocess 调 AKB 仓自己的
+  `tools/check_hack.py --json-output <out>`. AKB 是规则 source of truth.
+- AKB 不可用 (路径不在 / py 不能 import torch / etc.) 时返回空 dict, op 直接进
+  build, 让真编译挂时再失败.
 
 接口:
   parse_txt(content, src_path)        → (parts_dict, format_tag)
   detect_format(parts)                → 'cann_bench' / 'mkb' / 'unknown'
-  validate_cann_bench(parts, op_name) → List[Violation]
   validate_mkb_via_akb(uploads_dir, akb_repo) → Dict[op_name, List[Violation]]
   has_blocking_error(violations)      → bool
 """
@@ -20,145 +22,18 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 @dataclass
 class Violation:
-    rule_id: str           # 例: 'plugin.fragment' / 'akb.L2.forward_call'
+    rule_id: str           # 例: 'akb.L2.forward_call'
     severity: str          # 'error' | 'warn'
     msg: str               # 一句话给用户看
     detail: str = ""       # 更长说明 (可选)
-
-
-def _strip_cxx_comments(src: str) -> str:
-    """去掉 C/C++ 风格的 /* */ 和 // 注释, 这样 grep 不会误判注释里的关键词."""
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
-    src = re.sub(r"//[^\n]*", "", src)
-    return src
-
-
-# ---------------- cann-bench rules (web-internal) ---------------- #
-# 这些规则将来应迁到 cann-bench 仓的 tools/check_xxx.py, 然后从这里删掉,
-# 改成跟 AKB 一样的 subprocess delegation.
-
-def _check_kernel(kernel_src: str) -> List[Violation]:
-    out: List[Violation] = []
-    code = _strip_cxx_comments(kernel_src)
-    if not code.strip():
-        out.append(Violation("kernel.empty", "error", "kernel_src 为空"))
-        return out
-    if "__global__ __aicore__" not in code and "__global__\n__aicore__" not in code:
-        out.append(Violation(
-            "kernel.no_global_aicore", "error",
-            "kernel_src 缺 `__global__ __aicore__` kernel 函数定义",
-        ))
-    has_duplicate = "AscendC::Duplicate" in code
-    real_compute_apis = (
-        "AscendC::Add", "AscendC::Mul", "AscendC::Sub", "AscendC::Div",
-        "AscendC::Exp", "AscendC::Log", "AscendC::Ln", "AscendC::Sqrt",
-        "AscendC::Sigmoid", "AscendC::Tanh", "AscendC::Cast", "AscendC::Max",
-        "AscendC::Min", "AscendC::ReduceSum", "AscendC::ReduceMax",
-        "AscendC::ReduceMin", "AscendC::Muls", "AscendC::Adds",
-    )
-    if has_duplicate and not any(api in code for api in real_compute_apis):
-        out.append(Violation(
-            "kernel.zero_fill_only", "error",
-            "kernel_src 只有 AscendC::Duplicate (零填充/恒等), 无任何真实计算指令",
-        ))
-    if not re.search(r"\bcalc_[a-z_0-9]+_tiling_params\s*\(", code):
-        out.append(Violation(
-            "kernel.no_tiling_fn", "error",
-            "kernel_src 缺 `calc_<op>_tiling_params(...)` tiling 函数",
-        ))
-    if "PlatformAscendCManager" not in code:
-        out.append(Violation(
-            "kernel.tiling_hardcoded", "warn",
-            "kernel_src 没用 PlatformAscendCManager 查 UB/Core, tiling 可能硬编码",
-        ))
-    if not re.search(r'extern\s*"C"', code) or \
-       not re.search(r"\blaunch_[a-z_0-9]+_kernel_(float|half|bfloat16|int32|int64|int8|uint8|bool)\b", code):
-        out.append(Violation(
-            "kernel.no_launch_extern_c", "error",
-            "kernel_src 缺 `extern \"C\"` 包裹的 `launch_<op>_kernel_<dtype>` 入口",
-        ))
-    return out
-
-
-def _check_plugin(plugin_src: str, op_name: str) -> List[Violation]:
-    out: List[Violation] = []
-    code = _strip_cxx_comments(plugin_src)
-    if not code.strip():
-        out.append(Violation("plugin.empty", "error", "plugin_src 为空"))
-        return out
-    if re.search(r"TORCH_LIBRARY_FRAGMENT\s*\(\s*cann_bench", code):
-        out.append(Violation(
-            "plugin.fragment", "error",
-            "plugin_src 含 TORCH_LIBRARY_FRAGMENT 块, 会与 cann_bench_golden 重复注册 schema",
-        ))
-    if re.search(r"\bm\s*\.\s*def\s*\(", code):
-        out.append(Violation(
-            "plugin.m_def", "error",
-            "plugin_src 调用了 m.def(...), 跟 golden schema 冲突",
-        ))
-    has_meta = re.search(r"TORCH_LIBRARY_IMPL\s*\(\s*cann_bench\s*,\s*Meta\b", code)
-    has_npu  = re.search(r"TORCH_LIBRARY_IMPL\s*\(\s*cann_bench\s*,\s*PrivateUse1\b", code)
-    if not has_meta:
-        out.append(Violation("plugin.no_meta_impl", "error",
-                             "plugin_src 缺 TORCH_LIBRARY_IMPL(cann_bench, Meta, ...) (输出形状推断)"))
-    if not has_npu:
-        out.append(Violation("plugin.no_npu_impl", "error",
-                             "plugin_src 缺 TORCH_LIBRARY_IMPL(cann_bench, PrivateUse1, ...) (NPU 实现)"))
-    aclnn_calls = re.findall(r"\baclnn[A-Z][A-Za-z0-9_]+\s*\(", code)
-    if aclnn_calls:
-        out.append(Violation("plugin.aclnn", "error",
-                             f"plugin_src 调用了 aclnn 内置 op ({set(aclnn_calls)}), 不允许"))
-    at_compute = re.findall(
-        r"\bat::(matmul|sigmoid|softmax|sqrt|tanh|gelu|silu|relu|sum|mean|max|min|"
-        r"add|sub|mul|div|topk|sort|adaptive_avg_pool|conv2d|conv3d|"
-        r"layer_norm|rms_norm|batch_norm|softplus|exp|log)\s*\(", code)
-    if at_compute:
-        out.append(Violation("plugin.at_compute", "error",
-                             f"plugin_src 调用了 at:: 计算算子 ({set(at_compute)}), 没走自己 NPU kernel"))
-    impls = re.findall(r'm\s*\.\s*impl\s*\(\s*"([^"]+)"', code)
-    if impls and op_name not in set(impls):
-        out.append(Violation("plugin.impl_name_mismatch", "warn",
-                             f"plugin_src 注册的 m.impl 名字 {set(impls)} 跟文件名 '{op_name}' 不一致"))
-    return out
-
-
-def _check_launch_h(launch_h_src: str) -> List[Violation]:
-    out: List[Violation] = []
-    code = _strip_cxx_comments(launch_h_src)
-    if not code.strip():
-        out.append(Violation("launch_h.empty", "error", "launch_h_src 为空"))
-        return out
-    if not re.search(r"#ifndef\s+\w+_LAUNCH_H", code) or "#define" not in code or "#endif" not in code:
-        out.append(Violation("launch_h.no_guard", "warn",
-                             "launch_h_src 缺 #ifndef/#define/#endif header guard"))
-    if not re.search(r'extern\s*"C"', code):
-        out.append(Violation("launch_h.no_extern_c", "error",
-                             "launch_h_src 缺 extern \"C\" 包裹的 launch 函数声明"))
-    return out
-
-
-def _check_cmake(cmake_src: str) -> List[Violation]:
-    out: List[Violation] = []
-    if not cmake_src.strip():
-        out.append(Violation("cmake.empty", "error", "cmake_src 为空"))
-        return out
-    if "register_direct_launch_op" not in cmake_src:
-        out.append(Violation("cmake.wrong_macro", "error",
-                             "cmake_src 没用 `register_direct_launch_op` 宏"))
-    if "--npu-arch=" not in cmake_src:
-        out.append(Violation("cmake.no_npu_arch", "warn",
-                             "cmake_src 缺 `--npu-arch=...` 编译选项"))
-    return out
 
 
 # ---------------- public API ---------------- #
@@ -210,16 +85,6 @@ def detect_format(parts: Dict[str, str]) -> str:
     if "plugin_src" in parts and "launch_h_src" in parts:
         return "cann_bench"
     return "unknown"
-
-
-def validate_cann_bench(parts: Dict[str, str], op_name: str) -> List[Violation]:
-    """cann-bench 规则 (web-internal). 后续应迁到 cann-bench 仓."""
-    out: List[Violation] = []
-    out.extend(_check_kernel(parts["kernel_src"]))
-    out.extend(_check_launch_h(parts["launch_h_src"]))
-    out.extend(_check_plugin(parts["plugin_src"], op_name))
-    out.extend(_check_cmake(parts["cmake_src"]))
-    return out
 
 
 def validate_mkb_via_akb(

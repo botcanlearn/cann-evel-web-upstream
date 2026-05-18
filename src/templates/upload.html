@@ -122,8 +122,8 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
     <details class="hint" style="margin-top: 1em">
         <summary>提交后会经过哪些阶段</summary>
 <ol>
-    <li><strong>Anti-hack 校验</strong>(秒级): 静态扫每个 .txt, 命中违规 (例如 plugin 写了 m.def, 或 ModelNew forward 里调 PyTorch 高阶算子) 的算子直接标 fail, 不进编译</li>
-    <li><strong>批量编译</strong>(分钟级): 通过校验的算子组装到对应仓的 build 工程, bisheng + g++ 编译; 失败的标 compile_fail, 不阻塞其它算子</li>
+    <li><strong>格式解析 + Anti-hack</strong>(秒级): parse 4/6 字符串; MKB 走 AKB <code>tools/check_hack.py</code> 静态扫 (例如 ModelNew forward 里调 PyTorch 高阶算子直接 fail); cann-bench 不做 web-side 校验, 由仓自己 build/runtime 兜底. parse 失败的算子 (.txt 语法错/缺变量) 走 anti_hack_fail, 不进编译</li>
+    <li><strong>批量编译</strong>(分钟级): 通过解析/校验的算子组装到对应仓的 build 工程, bisheng + g++ 编译; 失败的标 compile_fail, 不阻塞其它算子</li>
     <li><strong>NPU 评测</strong>(几分钟): 对编译过的算子上指定板号跑精度评测</li>
     <li><strong>报告聚合</strong>: 每个算子一行 verdict (passed / accuracy_fail / compile_fail / anti_hack_fail) + 失败时错位 ±5 行源码 + 下载链接</li>
 </ol>
