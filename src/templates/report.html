@@ -7,7 +7,7 @@
         <span class="badge {{ backend_css }}" style="vertical-align:.3em;margin-left:.4em;font-size:.45em;">{{ backend_label }}</span>
         <span class="badge backend-unk" style="vertical-align:.3em;font-size:.45em;">NPU #{{ job.device_id if job.device_id is not none else "?" }}</span>
     </h2>
-    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.8em;letter-spacing:.04em;">
+    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.95em;letter-spacing:.04em;">
         <code>{{ job_id }}</code> · {{ job.created_at }}
     </p>
     <div class="summary">
@@ -97,5 +97,5 @@
     </ul>
 </section>
 
-<p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.85em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
+<p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.95em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
 {% endblock %}

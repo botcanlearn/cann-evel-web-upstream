@@ -3,7 +3,7 @@
 {% block content %}
 <section class="card">
     <h2 style="margin-bottom:.2em">{% if job.alias %}{{ job.alias }}{% else %}Job 进度{% endif %}</h2>
-    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.8em;letter-spacing:.04em;"><code>{{ job.id }}</code></p>
+    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.95em;letter-spacing:.04em;"><code>{{ job.id }}</code></p>
 
     <table class="meta">
         {% if job.alias %}<tr><th>别名</th><td><strong>{{ job.alias }}</strong></td></tr>{% endif %}
@@ -16,18 +16,18 @@
     </table>
 
     <div id="progress-block" style="margin-top:var(--r5)">
-        <div id="anti-hack-line" class="hint" style="margin-bottom:.5em;font-family:var(--font-mono);font-size:.85em;"></div>
-        <div id="compile-line" class="hint" style="margin-bottom:.4em;font-family:var(--font-mono);font-size:.85em;"></div>
+        <div id="anti-hack-line" class="hint" style="margin-bottom:.5em;font-family:var(--font-mono);font-size:.95em;"></div>
+        <div id="compile-line" class="hint" style="margin-bottom:.4em;font-family:var(--font-mono);font-size:.95em;"></div>
         <div id="progress-bar-wrap" class="progress-bar" style="display:none">
             <div id="progress-bar-fill" class="progress-bar-fill"></div>
         </div>
     </div>
 
-    <p id="poll-msg" class="hint" style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.8em;">
+    <p id="poll-msg" class="hint" style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.9em;">
         <span style="display:inline-block;width:6px;height:6px;background:var(--info);border-radius:50%;margin-right:.4em;vertical-align:middle;animation:pulse 1.4s ease-in-out infinite;"></span>
         每 3 秒自动刷新, 完成后自动跳转报告页…
     </p>
-    <p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.85em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
+    <p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.95em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
 </section>
 
 <script>
