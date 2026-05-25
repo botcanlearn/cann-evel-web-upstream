@@ -356,25 +356,60 @@ GET /api/v1/jobs/<job_id>/result  →
   "result": {{
     "ops": [{{
       "op":        "<算子名>",
+      "backend":   "mkb | cann_bench",   // 决定 raw 字段 schema, 见下
       "verdict":   "passed | accuracy_fail | compile_fail | runtime_fail | timeout_fail | anti_hack_fail | eval_aborted",
       "summary":   "<一句话原因>",
-      "violations": [...],          // anti-hack 违规列表 (anti_hack_fail 时非空)
-      "log_url":   "/api/v1/jobs/<job_id>/logs/<op>",   // 详细日志 (见 Step 4)
-      "raw": {{                     // MKB 评测器原始输出
-        "compiled":         true|false,
-        "correctness":      true|false,
-        "performance":      {{...}}|null,
-        "compile_info":     "<C++ 编译错位, cpp:行号:列号: error ...>",
-        "correctness_info": "<精度/timeout 原因>",
-        "failure_stage":    "compile_error | runtime_error | precision_error | timeout | segfault | runner_crash | fatal_config | null",
-        "duration_sec":     12.34,
-        "log_path":         "op_logs/<op>.log"
-      }}
+      "case_pass": N,                    // 通过 case 数 (两种 backend 都有)
+      "case_total": N,                   // 总 case 数
+      "violations": [...],               // anti-hack 违规列表 (anti_hack_fail 时非空; cann-bench 路径不做 web 校验, 永远空)
+      "log_url":   "/api/v1/jobs/<job_id>/logs/<op>",   // MKB 路径有详细日志 (Step 4); cann-bench 路径暂没有, 调会 404
+      "raw":       {{ ... 见下 }}
     }}],
     "summary": "X/Y ops passed",
     "backend": "mkb | cann_bench"
   }}
 }}
+
+#### raw 字段 — 按 backend 不同 schema
+
+**backend = "mkb"** (AscendCKernelBench 评测器原始输出):
+{{
+  "compiled":         true|false,
+  "correctness":      true|false,
+  "performance":      {{mean, std, min, max, count}}|null,   // 单位 ms
+  "compile_info":     "<C++ 编译错位, cpp:行号:列号: error ...>",
+  "correctness_info": "<精度/timeout 原因>",
+  "failure_stage":    "compile_error | runtime_error | precision_error | timeout | segfault | runner_crash | fatal_config | null",
+  "duration_sec":     12.34,
+  "log_path":         "op_logs/<op>.log"
+}}
+
+**backend = "cann_bench"** (cann-bench OperatorReport 透传):
+{{
+  "rel_path":                "level1/sigmoid",        // 末段 = op 名 (snake_case)
+  "operator":                "Sigmoid",                // PascalCase, proto.yaml 的 name
+  "total_cases":             N,
+  "passed_cases":            N,
+  "failed_cases":            N,
+  "pass_rate":               0.7,                      // passed/total
+  "avg_speedup":             0.14,                     // 相对 baseline 平均加速比
+  "score":                   53.10,                    // 综合得分 (0-100), w_c·δ_pass + w_f·acc + w_p·perf
+  "cases": [{{
+    "case_id":     "level1/sigmoid_1",
+    "status":      "success | failed",                 // (无 skipped, cann-bench 当前只发这俩)
+    "elapsed_us":  24.6,                                // candidate kernel 实测耗时
+    "error_msg":   "<失败原因, success 时 null>",
+    "accuracy":    {{...}},                             // 精度对比详情, success 时也有
+    "perf":        {{elapsed_us, speedup, perf_score, ...}},
+    "baseline_perf_us": ...,
+    "t_hw_us":     ...,                                 // 硬件理论下界
+    ...
+  }}],
+  "compilation_error":         "<编译错, 编译挂时才有>",
+  "subprocess_failure_reason": "<子进程崩, 极少出现>"
+}}
+
+⚠️ 解析时**先看 `backend` 字段**再决定读 raw 哪些字段, 否则 KeyError.
 
 ### Step 4. (可选) 拉单算子详细日志
 GET /api/v1/jobs/<job_id>/logs/<op>  →  text/plain
