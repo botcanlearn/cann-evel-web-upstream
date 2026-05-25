@@ -164,15 +164,27 @@ def extract_single_op_verdict(job_dir: Path) -> Dict:
 
     Returns:
         {
-            "verdict": str,         # passed / accuracy_fail / compile_fail / anti_hack_fail / eval_aborted / unknown
-            "compiled": bool|None,   # raw.compiled
-            "correctness": bool|None, # raw.correctness
-            "performance_ms": float|None,
-            "summary": str,
+            "verdict":         str,           # passed / accuracy_fail / compile_fail / ...
+            "backend":         str,           # mkb / cann_bench
+            "compiled":        bool|None,
+            "correctness":     bool|None,     # 全 case 通过为 True
+            "performance_ms":  float|None,    # MKB: perf.mean; cann-bench: 无直接对应, 留 None
+            "case_pass":       int|None,      # cann-bench: passed_cases
+            "case_total":      int|None,
+            "score":           float|None,    # cann-bench: 综合得分 (0-100)
+            "summary":         str,
         }
-    没 result.json 时返空 verdict 用于 running/queued 行.
+    没 result.json 时返空 verdict (用于 running/queued 行渲染).
+
+    两种 backend raw schema 完全不同, 这里做映射:
+      MKB raw:        {compiled, correctness, performance: {mean,...}, compile_info, ...}
+      cann-bench raw: {rel_path, operator, total_cases, passed_cases, score, cases[], compilation_error?, ...}
     """
-    out = {"verdict": "", "compiled": None, "correctness": None, "performance_ms": None, "summary": ""}
+    out = {
+        "verdict": "", "backend": "", "compiled": None, "correctness": None,
+        "performance_ms": None, "case_pass": None, "case_total": None,
+        "score": None, "summary": "",
+    }
     p = job_dir / "result.json"
     if not p.is_file():
         return out
@@ -186,13 +198,33 @@ def extract_single_op_verdict(job_dir: Path) -> Dict:
     o = ops[0]   # 单 op 场景, 取第一个
     out["verdict"] = o.get("verdict", "unknown")
     out["summary"] = o.get("summary", "")
+    out["backend"] = o.get("backend") or d.get("backend") or ""
+    # case_pass/case_total 是 web 内部统一字段, 两种 backend 都有
+    out["case_pass"] = o.get("case_pass")
+    out["case_total"] = o.get("case_total")
     raw = o.get("raw") or {}
-    out["compiled"] = raw.get("compiled")
-    out["correctness"] = raw.get("correctness")
-    perf = raw.get("performance")
-    # MKB 的 performance 是 dict {mean, std, min, max, count} 或 None
-    if isinstance(perf, dict):
-        out["performance_ms"] = perf.get("mean")
-    elif isinstance(perf, (int, float)):
-        out["performance_ms"] = perf
+
+    if out["backend"] == "cann_bench":
+        # cann-bench OperatorReport schema
+        compile_err = raw.get("compilation_error")
+        # 没有 compilation_error 字段 (None or 缺) 视为编译通过
+        out["compiled"] = (compile_err is None) if raw else None
+        total = raw.get("total_cases")
+        passed = raw.get("passed_cases")
+        if total is not None and passed is not None:
+            out["correctness"] = (passed == total and total > 0)
+        out["score"] = raw.get("score")
+        # cann-bench 不直接吐 performance_ms; raw.avg_speedup 是相对 baseline 的比例
+        # 没意义直接当 ms, 留 None. 想看 case 级时间得遍历 raw.cases[].elapsed_us
+    else:
+        # MKB raw schema (default, 兼容老行为)
+        out["compiled"] = raw.get("compiled")
+        out["correctness"] = raw.get("correctness")
+        perf = raw.get("performance")
+        # MKB performance 是 dict {mean, std, min, max, count} 或 None
+        if isinstance(perf, dict):
+            out["performance_ms"] = perf.get("mean")
+        elif isinstance(perf, (int, float)):
+            out["performance_ms"] = perf
+
     return out
