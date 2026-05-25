@@ -12,7 +12,7 @@
         <tr><th>提交时间</th><td>{{ job.created_at }}</td></tr>
         <tr><th>算子数</th><td>{{ job.ops_count }}</td></tr>
         <tr><th>NPU 板号</th><td>{% if job.device_id is not none %}<code>#{{ job.device_id }}</code>{% else %}—{% endif %}</td></tr>
-        <tr><th>摘要</th><td id="summary" style="font-family:var(--font-display);font-style:italic;">{{ job.summary or "—" }}</td></tr>
+        <tr><th>摘要</th><td id="summary">{{ job.summary or "—" }}</td></tr>
     </table>
 
     <div id="progress-block" style="margin-top:var(--r5)">

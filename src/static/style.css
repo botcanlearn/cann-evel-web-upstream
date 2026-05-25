@@ -3,7 +3,7 @@
    warm-paper · editorial serif display · mono data · hairline tables
    ========================================================================== */
 
-@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Noto+Serif+SC:wght@400;700&family=Noto+Sans+SC:wght@300;400;500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Geist:wght@300;400;500;600;700&family=Noto+Sans+SC:wght@300;400;500;700&display=swap');
 
 :root {
     /* warm paper palette — read-friendly, instrument-like */
@@ -33,10 +33,10 @@
     --info:             #1d4d6e;
     --info-soft:        #d8e5ec;
 
-    /* type stacks */
-    --font-display:  'Instrument Serif', 'Noto Serif SC', Georgia, serif;
+    /* type stacks — JetBrains Mono 做主代码字体 (主流, 工程友好), Geist 做 UI body */
+    --font-display:  'Geist', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-sans:     'Geist', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-mono:     'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-mono:     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
     /* layout rhythm — 8px base */
     --r1: .25rem; --r2: .5rem; --r3: .75rem; --r4: 1rem;
@@ -94,10 +94,10 @@ header::after {
 }
 
 header h1 {
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: clamp(1.5rem, 2.8vw, 2.1rem);
-    letter-spacing: -0.01em;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: clamp(1.15rem, 2vw, 1.5rem);
+    letter-spacing: -0.02em;
     margin: 0;
     color: var(--ink);
     line-height: 1.05;
@@ -131,20 +131,21 @@ header nav a:hover {
     border-bottom-color: var(--accent);
 }
 
-/* role badge inline in masthead — italic, distinctive */
+/* role badge inline in masthead */
 .role-badge {
     display: inline-block;
     margin-left: var(--r3);
-    padding: 1px 0.5rem;
-    font-family: var(--font-display);
-    font-style: italic;
-    font-size: 0.6em;
-    letter-spacing: 0;
-    text-transform: none;
+    padding: 2px 0.55rem;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 0.55em;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
     color: var(--accent);
     background: var(--accent-soft);
+    border: 1px solid var(--accent);
     border-radius: 2px;
-    vertical-align: 0.4em;
+    vertical-align: 0.3em;
 }
 .role-badge-human, .role-badge-agent { /* both styled via --accent */ }
 
@@ -167,23 +168,23 @@ footer {
 footer small { display: block; max-width: 70ch; }
 footer strong { color: var(--ink); font-weight: 600; }
 
-/* ===== HEADINGS ===== */
+/* ===== HEADINGS — bold sans, no italic ===== */
 h2 {
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 2.1rem;
-    letter-spacing: -0.015em;
+    font-family: var(--font-sans);
+    font-weight: 700;
+    font-size: 1.75rem;
+    letter-spacing: -0.025em;
     color: var(--ink);
     margin: 0 0 var(--r3);
-    line-height: 1.1;
+    line-height: 1.15;
 }
 h3 {
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 1.5rem;
+    font-family: var(--font-sans);
+    font-weight: 600;
+    font-size: 1.25rem;
     margin: var(--r5) 0 var(--r3);
     color: var(--ink);
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
 }
 h4 {
     font-family: var(--font-mono);
@@ -303,7 +304,7 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="file"]:focus {
     border-color: var(--ink);
     background: var(--paper);
 }
-input::placeholder { color: var(--ink-faint); font-style: italic; }
+input::placeholder { color: var(--ink-faint); }
 
 /* ===== TABLES ===== */
 table.jobs, table.meta {
@@ -481,9 +482,8 @@ table.meta td {
 .op .op-summary {
     color: var(--ink-2);
     margin-left: 0.6em;
-    font-size: 0.95em;
-    font-style: italic;
-    font-family: var(--font-display);
+    font-size: 0.9em;
+    font-family: var(--font-sans);
 }
 .op-body { padding: var(--r3) 0 var(--r2); }
 .excerpt {
@@ -736,9 +736,9 @@ details.hint[open] summary { color: var(--ink); margin-bottom: var(--r2); }
     text-align: center;
     padding: var(--r7) var(--r4);
     color: var(--ink-3);
-    font-family: var(--font-display);
-    font-style: italic;
-    font-size: 1.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.95rem;
+    letter-spacing: 0.02em;
     background: var(--paper-card);
     border: 1px dashed var(--hairline-strong);
     border-radius: 2px;

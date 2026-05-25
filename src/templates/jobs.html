@@ -47,7 +47,7 @@
                 <td><span class="status status-{{ j.status }}">{{ j.status }}</span></td>
                 <td>{{ j.ops_count }}</td>
                 <td>{% if j.device_id is not none %}<code>#{{ j.device_id }}</code>{% else %}<span class="hint">—</span>{% endif %}</td>
-                <td><span style="font-family:var(--font-display);font-style:italic;">{{ j.summary or "—" }}</span></td>
+                <td>{{ j.summary or "—" }}</td>
                 <td>
                     {% if j.status == 'done' %}
                         <a href="/report/{{ j.id }}">报告 →</a>
