@@ -767,6 +767,10 @@ details.hint[open] summary { color: var(--ink); margin-bottom: var(--r2); }
     overflow: hidden;
     animation: dd-pop .14s ease-out;
 }
+/* HTML [hidden] 属性默认 display:none, 但被上面 display:flex 覆盖了, 这里显式还原 */
+.filter-dd-panel[hidden],
+.filter-dd-count[hidden],
+.filter-dd-empty[hidden] { display: none !important; }
 @keyframes dd-pop {
     from { opacity: 0; transform: translateY(-4px); }
     to   { opacity: 1; transform: translateY(0); }
