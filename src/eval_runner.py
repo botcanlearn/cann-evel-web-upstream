@@ -207,7 +207,9 @@ def parse_eval_reports_cb(job_archive_dir: Path) -> List[Dict]:
     reports_dir = job_archive_dir / "reports"
     if not reports_dir.is_dir():
         return []
-    jsons = sorted(reports_dir.glob("eval_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    # rglob: cann-bench 写到 reports/<bench_name>/eval_*.json (默认 cann/),
+    # 顶层 glob 扫不到子目录里的报告
+    jsons = sorted(reports_dir.rglob("eval_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not jsons:
         return []
     try:
