@@ -17,7 +17,7 @@
                 <th>状态</th>
                 <th>编译</th>
                 <th>精度</th>
-                <th>性能 (ms)</th>
+                <th>性能<small class="hint"> ms/得分</small></th>
                 <th>NPU</th>
                 <th></th>
             </tr>
@@ -39,18 +39,22 @@
                 {% else %}<span class="badge fail">✗</span>{% endif %}
                 </td>
 
-                {# 精度 #}
+                {# 精度: 显示 ✓/✗ 加 pass/total 分数 (对两种 backend 都有意义) #}
                 <td>
                 {% if v.correctness is none %}<span class="hint">—</span>
                 {% elif v.correctness %}<span class="badge ok">✓</span>
+                  {% if v.case_total %}<small class="hint">{{ v.case_pass }}/{{ v.case_total }}</small>{% endif %}
                 {% else %}<span class="badge fail">✗</span>
+                  {% if v.case_total %}<small class="hint">{{ v.case_pass }}/{{ v.case_total }}</small>{% endif %}
                   {% if "Timeout" in v.summary %}<small class="hint">timeout</small>{% endif %}
                 {% endif %}
                 </td>
 
-                {# 性能 #}
+                {# 性能 / 得分: MKB 显示 perf ms; cann-bench 显示 score (0-100) #}
                 <td>
-                {% if v.performance_ms is not none %}{{ "%.3f"|format(v.performance_ms) }}
+                {% if v.backend == "cann_bench" and v.score is not none %}
+                  <strong>{{ "%.1f"|format(v.score) }}</strong><small class="hint">/100</small>
+                {% elif v.performance_ms is not none %}{{ "%.3f"|format(v.performance_ms) }}
                 {% else %}<span class="hint">—</span>{% endif %}
                 </td>
 
