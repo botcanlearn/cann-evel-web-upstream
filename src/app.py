@@ -490,8 +490,9 @@ def api_v1_job_result(job_id: str):
     result = report_render.load_result_json(job_dir)
     if not result:
         raise HTTPException(404, "result.json not found (worker may have crashed)")
-    # 给每个 op 注入 log_url. 两种 backend 语义不同:
-    #   MKB: raw.log_path 指向 op_logs/<op>.log (per-op 详细日志), URL 走
+    # 给每个 op 注入 log_url. 两种 backend 语义不同, 用显式 backend 守护
+    # 避免两边状态串味:
+    #   mkb: raw.log_path 指向 op_logs/<op>.log (per-op 详细日志), URL 走
     #        /api/v1/jobs/<id>/logs/<op>
     #   cann_bench: 不写 op_logs, 但有完整 subprocess 输出 eval_stdout.log,
     #        URL 走通用 /download/<id>/eval_stdout.log 端点
@@ -501,7 +502,7 @@ def api_v1_job_result(job_id: str):
     for op in (result.get("ops") or []):
         raw = op.get("raw") or {}
         backend = op.get("backend") or ""
-        if raw.get("log_path") and _OP_NAME_RE.match(op.get("op", "")):
+        if backend == "mkb" and raw.get("log_path") and _OP_NAME_RE.match(op.get("op", "")):
             op["log_url"] = f"/api/v1/jobs/{job_id}/logs/{op['op']}"
         elif backend == "cann_bench" and has_eval_stdout:
             op["log_url"] = f"/download/{job_id}/eval_stdout.log"
