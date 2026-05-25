@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import anti_hack
 from . import db
+from . import root_cause as rc
 
 log = logging.getLogger("cann_eval_web.eval_runner")
 
@@ -747,14 +748,20 @@ def _eval_cann_bench(
             compile_err = rec.get("compilation_error")
             if compile_err:
                 ctx = extract_error_context_cb(archive, op_name)
+                # L1 根因分类: 从报告 compilation_error + compile log 合起来匹配规则
+                err_text = str(compile_err) + "\n" + (compile_errors_log.get(op_name, "") or "")
+                root, first_err = rc.extract_root_cause(err_text)
                 per_op.append({**common, "verdict": "compile_fail",
                                "summary": str(compile_err)[:200],
                                "context": ctx, "raw": rec,
+                               "root_cause": root, "first_error": first_err,
                                "case_pass": 0, "case_total": 0})
                 continue
             if subproc_fail:
+                root, first_err = rc.extract_root_cause(str(subproc_fail))
                 per_op.append({**common, "verdict": "eval_aborted",
                                "summary": str(subproc_fail)[:200], "raw": rec,
+                               "root_cause": root, "first_error": first_err,
                                "case_pass": 0, "case_total": 0})
                 continue
             cases = rec.get("cases") or []
@@ -775,10 +782,12 @@ def _eval_cann_bench(
                      if c.get("status") == "failed" and c.get("error_msg")),
                     "",
                 )
+                root, first_err = rc.extract_root_cause(err_msg) if err_msg else ("", "")
                 per_op.append({**common, "verdict": "accuracy_fail",
                                "summary": (err_msg[:200] if err_msg
                                            else f"{passed_n}/{total_n} cases passed"),
                                "raw": rec,
+                               "root_cause": root, "first_error": first_err,
                                "case_pass": passed_n, "case_total": total_n})
             continue
 
@@ -786,16 +795,27 @@ def _eval_cann_bench(
         if op_name in quarantine_dirs:
             err = compile_errors_log.get(op_name, "compile failed")
             ctx = extract_error_context_cb(archive, op_name)
+            root, first_err = rc.extract_root_cause(err)
             per_op.append({**common, "verdict": "compile_fail",
-                           "summary": err, "context": ctx,
+                           "summary": err[:200], "context": ctx,
+                           "root_cause": root, "first_error": first_err,
                            "case_pass": 0, "case_total": 0})
         elif op_name in csrc_dirs:
-            hint = ""
-            m = re.search(r"RuntimeError:[^\n]+", eval_result.get("stdout", ""))
-            if m:
-                hint = m.group(0)[:200]
-            per_op.append({**common, "verdict": "eval_aborted",
-                           "summary": hint or "compiled but no eval result",
+            # 编译过但报告里没此 op — 看 subprocess stdout 抓真错
+            stdout_text = eval_result.get("stdout", "") or ""
+            root, first_err = rc.extract_root_cause(stdout_text)
+            hint = first_err or "compiled but no eval result"
+            # 区分 verdict: 命中 "环境/依赖缺失" 是 build 没起 (整个工程挂);
+            # 命中 RuntimeError/连锁错误 是 runtime; 其它仍是 eval_aborted
+            if root == "环境/依赖缺失":
+                verdict = "build_aborted"
+            elif root in ("其他低频错误", "连锁错误过多") and "runtime" in stdout_text.lower():
+                verdict = "runtime_fail"
+            else:
+                verdict = "eval_aborted"
+            per_op.append({**common, "verdict": verdict,
+                           "summary": hint[:200],
+                           "root_cause": root, "first_error": first_err,
                            "case_pass": 0, "case_total": 0})
         else:
             per_op.append({**common, "verdict": "unknown",
