@@ -362,7 +362,7 @@ GET /api/v1/jobs/<job_id>/result  →
       "case_pass": N,                    // 通过 case 数 (两种 backend 都有)
       "case_total": N,                   // 总 case 数
       "violations": [...],               // anti-hack 违规列表 (anti_hack_fail 时非空; cann-bench 路径不做 web 校验, 永远空)
-      "log_url":   "/api/v1/jobs/<job_id>/logs/<op>",   // MKB 路径有详细日志 (Step 4); cann-bench 路径暂没有, 调会 404
+      "log_url":   "<URL>",              // 两种 backend 语义不同, 见下
       "raw":       {{ ... 见下 }}
     }}],
     "summary": "X/Y ops passed",
@@ -410,6 +410,15 @@ GET /api/v1/jobs/<job_id>/result  →
 }}
 
 ⚠️ 解析时**先看 `backend` 字段**再决定读 raw 哪些字段, 否则 KeyError.
+
+#### log_url 字段 — 按 backend 不同语义
+
+- **backend = "mkb"**: `log_url` = `/api/v1/jobs/<id>/logs/<op>`, 返回**单算子**详细日志
+  (msopgen / build.sh / Deploy / pybind 各阶段 + CANN runtime 错误栈)
+- **backend = "cann_bench"**: `log_url` = `/download/<id>/eval_stdout.log`, 返回
+  **整 job 完整 subprocess 输出** (cann-bench 不按算子拆日志; 这里包含 build.sh
+  全过程 + cann-bench cli 评测过程 + 每个 case 的 PASS/FAIL 行)
+- 部分 verdict (anti_hack_fail / parse error) 没产物, `log_url` 不出现
 
 ### Step 4. (可选) 拉单算子详细日志
 GET /api/v1/jobs/<job_id>/logs/<op>  →  text/plain
@@ -481,12 +490,21 @@ def api_v1_job_result(job_id: str):
     result = report_render.load_result_json(job_dir)
     if not result:
         raise HTTPException(404, "result.json not found (worker may have crashed)")
-    # 给每个 op 注入 log_url. raw.log_path 由 MKB 在 result_item 里写, 形如
-    # "op_logs/<op>.log". 数据层只存相对路径, URL 在响应渲染时拼.
+    # 给每个 op 注入 log_url. 两种 backend 语义不同:
+    #   MKB: raw.log_path 指向 op_logs/<op>.log (per-op 详细日志), URL 走
+    #        /api/v1/jobs/<id>/logs/<op>
+    #   cann_bench: 不写 op_logs, 但有完整 subprocess 输出 eval_stdout.log,
+    #        URL 走通用 /download/<id>/eval_stdout.log 端点
+    #   anti_hack_fail / 其它没产物的 verdict 不注入 log_url
+    eval_stdout = job_dir / "eval_stdout.log"
+    has_eval_stdout = eval_stdout.is_file()
     for op in (result.get("ops") or []):
         raw = op.get("raw") or {}
+        backend = op.get("backend") or ""
         if raw.get("log_path") and _OP_NAME_RE.match(op.get("op", "")):
             op["log_url"] = f"/api/v1/jobs/{job_id}/logs/{op['op']}"
+        elif backend == "cann_bench" and has_eval_stdout:
+            op["log_url"] = f"/download/{job_id}/eval_stdout.log"
     return JSONResponse({"job": job, "result": result})
 
 
