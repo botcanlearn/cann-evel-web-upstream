@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}归因分析统计 — kernel evaluation{% endblock %}
+{% block content %}
+<section>
+    <h2>归因分析 <small class="hint" style="font-family:var(--font-mono);font-size:.55em;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin-left:.5em;vertical-align:.3em;">/ failure analytics</small></h2>
+    <p class="hint">L1 规则化分类 + L2 AI 归因 (compile_fail 自动调 LLM 解析根因) 的累计统计. 每次评测自动写入.</p>
+
+    {# ----- HERO STATS ----- #}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:var(--r3);margin:var(--r4) 0;">
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase;">总记录</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ stats.total }}</div>
+            <div class="hint" style="font-size:.85em;margin-top:.3em;">最近 7 天 <strong style="color:var(--accent);">+{{ stats.week_count }}</strong></div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase;">AI 调用</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--accent);line-height:1.1;margin-top:.2em;">{{ stats.ai_called_count }}</div>
+            <div class="hint" style="font-size:.85em;margin-top:.3em;">总成本 <strong style="color:var(--ink);">${{ stats.ai_total_cost }}</strong></div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase;">AI 累计耗时</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ stats.ai_total_duration }}<small style="font-size:.45em;color:var(--ink-3);margin-left:.15em;">s</small></div>
+            <div class="hint" style="font-size:.85em;margin-top:.3em;">{% if stats.ai_called_count %}avg {{ "%.1f"|format(stats.ai_total_duration / stats.ai_called_count) }}s/op{% else %}—{% endif %}</div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase;">最新</div>
+            <div style="font-family:var(--font-mono);font-size:1rem;font-weight:600;color:var(--ink-2);line-height:1.3;margin-top:.4em;">{{ stats.latest_date or "—" }}</div>
+        </div>
+    </div>
+
+    {# ----- 根因 TOP N (the killer chart) ----- #}
+    <section class="card">
+        <h3>根因分布 <small class="hint" style="font-family:var(--font-mono);font-size:.55em;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin-left:.5em;vertical-align:.3em;">/ failure root causes</small></h3>
+        <p class="hint">L1 规则化分类, 优先级匹配. 数字越大优先修复方向越明确.</p>
+        {% if stats.root_cause_counts %}
+        {% set max_rc = stats.root_cause_counts.values() | max %}
+        <div style="margin-top:var(--r4);display:flex;flex-direction:column;gap:var(--r2);">
+            {% for cause, cnt in stats.root_cause_counts.items() %}
+            {% set pct = (cnt / max_rc * 100) | round %}
+            <div style="display:grid;grid-template-columns:14em 1fr 3em;gap:var(--r3);align-items:center;font-size:.92em;">
+                <div style="color:var(--ink);font-weight:500;">{{ cause }}</div>
+                <div style="background:var(--paper-deep);border:1px solid var(--hairline);border-radius:2px;height:1.6em;position:relative;overflow:hidden;">
+                    <div style="background:linear-gradient(90deg,var(--accent),var(--accent-deep));height:100%;width:{{ pct }}%;transition:width .4s ease;"></div>
+                </div>
+                <div style="font-family:var(--font-mono);font-weight:700;color:var(--ink);text-align:right;">{{ cnt }}</div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="hint">暂无根因数据 — 跑几个 compile_fail 的 job 后会自动累积.</p>
+        {% endif %}
+    </section>
+
+    {# ----- BUCKET DISTRIBUTION ----- #}
+    <section class="card">
+        <h3>Verdict 分布</h3>
+        {% if stats.bucket_counts %}
+        <div style="display:flex;flex-wrap:wrap;gap:var(--r2);margin-top:var(--r3);">
+            {% for bucket, cnt in stats.bucket_counts.items() %}
+            {% set b_class = "ok" if bucket == "OK" else ("fail" if bucket in ("COMPILE_FAIL","CORR_MISMATCH","CORR_RUNTIME","CORR_TIMEOUT") else "warn") %}
+            <div style="display:inline-flex;align-items:center;gap:.55em;padding:.4em .9em;background:var(--paper-card);border:1px solid var(--hairline-strong);border-left:3px solid var(--{{ 'ok' if b_class == 'ok' else ('fail' if b_class == 'fail' else 'warn') }});border-radius:2px;font-family:var(--font-mono);font-size:.92em;">
+                <strong style="color:var(--ink);">{{ cnt }}</strong>
+                <span style="color:var(--ink-2);">{{ bucket }}</span>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="hint">暂无数据.</p>
+        {% endif %}
+    </section>
+
+    {# ----- RECENT RECORDS TABLE ----- #}
+    <section>
+        <h3>最近 200 条记录</h3>
+        {% if records %}
+        <table class="jobs">
+            <thead>
+                <tr>
+                    <th>时间</th>
+                    <th>Job</th>
+                    <th>算子</th>
+                    <th>Bucket</th>
+                    <th>根因</th>
+                    <th>首错摘要</th>
+                    <th>AI</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for r in records %}
+                <tr>
+                    <td><span class="hint" style="font-family:var(--font-mono);font-size:.85em;">{{ r.created_at }}</span></td>
+                    <td><a href="/report/{{ r.job_id }}"><code>{{ r.job_id }}</code></a></td>
+                    <td><code>{{ r.op_name }}</code></td>
+                    <td>
+                        {% set b = r.bucket %}
+                        {% set b_class = "ok" if b == "OK" else ("fail" if b in ("COMPILE_FAIL","CORR_MISMATCH","CORR_RUNTIME","CORR_TIMEOUT") else "warn") %}
+                        <span class="badge {{ b_class }}">{{ b }}</span>
+                    </td>
+                    <td>{% if r.root_cause %}<span style="font-family:var(--font-mono);font-size:.88em;color:var(--accent-deep);font-weight:500;">{{ r.root_cause }}</span>{% else %}<span class="hint">—</span>{% endif %}</td>
+                    <td><small style="font-family:var(--font-mono);color:var(--ink-3);">{{ (r.first_error or r.short_note or "")[:90] }}</small></td>
+                    <td>{% if r.ai_called %}<span class="badge backend-mkb">AI</span>{% else %}<span class="hint">—</span>{% endif %}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="hint">暂无记录 — 跑几次评测后会自动出现.</p>
+        {% endif %}
+    </section>
+</section>
+{% endblock %}

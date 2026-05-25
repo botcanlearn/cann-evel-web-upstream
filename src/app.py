@@ -174,6 +174,23 @@ def job_status_page(request: Request, job_id: str):
     return templates.TemplateResponse(request, "job_status.html", {"job": job})
 
 
+@app.post("/jobs/{job_id}/delete")
+def delete_job_route(job_id: str):
+    """删 job + 关联 analysis_records, 重定向回历史列表."""
+    if not db.delete_job(job_id):
+        raise HTTPException(404, "job not found")
+    return RedirectResponse(url="/jobs", status_code=303)
+
+
+@app.get("/analysis", response_class=HTMLResponse)
+def analysis_stats_page(request: Request):
+    """L2 归因统计页: 根因 top N + bucket 分布 + AI 调用累计 + 最近记录."""
+    stats = db.get_analysis_stats()
+    records = db.list_analysis_records(limit=200)
+    return templates.TemplateResponse(request, "analysis.html",
+                                       {"stats": stats, "records": records})
+
+
 @app.get("/api/jobs/{job_id}")
 def job_status_api(job_id: str):
     job = db.get_job(job_id)
