@@ -2,27 +2,32 @@
 {% block title %}Job {{ job.id }} — kernel evaluation{% endblock %}
 {% block content %}
 <section class="card">
-    <h2>{% if job.alias %}{{ job.alias }} <small class="hint">— Job <code>{{ job.id }}</code></small>{% else %}Job <code>{{ job.id }}</code>{% endif %}</h2>
+    <h2 style="margin-bottom:.2em">{% if job.alias %}{{ job.alias }}{% else %}Job 进度{% endif %}</h2>
+    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.8em;letter-spacing:.04em;"><code>{{ job.id }}</code></p>
+
     <table class="meta">
         {% if job.alias %}<tr><th>别名</th><td><strong>{{ job.alias }}</strong></td></tr>{% endif %}
         <tr><th>状态</th><td><span id="status" class="status status-{{ job.status }}">{{ job.status }}</span></td></tr>
-        <tr><th>阶段</th><td><span id="phase">{{ job.phase or "—" }}</span></td></tr>
+        <tr><th>阶段</th><td><span id="phase" style="font-family:var(--font-mono);">{{ job.phase or "—" }}</span></td></tr>
         <tr><th>提交时间</th><td>{{ job.created_at }}</td></tr>
         <tr><th>算子数</th><td>{{ job.ops_count }}</td></tr>
-        <tr><th>NPU 板号</th><td>{{ job.device_id if job.device_id is not none else "—" }}</td></tr>
-        <tr><th>摘要</th><td id="summary">{{ job.summary or "—" }}</td></tr>
+        <tr><th>NPU 板号</th><td>{% if job.device_id is not none %}<code>#{{ job.device_id }}</code>{% else %}—{% endif %}</td></tr>
+        <tr><th>摘要</th><td id="summary" style="font-family:var(--font-display);font-style:italic;">{{ job.summary or "—" }}</td></tr>
     </table>
 
-    <div id="progress-block" style="margin-top: 1em">
-        <div id="anti-hack-line" class="hint" style="margin-bottom: 0.4em"></div>
-        <div id="compile-line"   class="hint" style="margin-bottom: 0.3em"></div>
-        <div id="progress-bar-wrap" class="progress-bar" style="display: none">
+    <div id="progress-block" style="margin-top:var(--r5)">
+        <div id="anti-hack-line" class="hint" style="margin-bottom:.5em;font-family:var(--font-mono);font-size:.85em;"></div>
+        <div id="compile-line" class="hint" style="margin-bottom:.4em;font-family:var(--font-mono);font-size:.85em;"></div>
+        <div id="progress-bar-wrap" class="progress-bar" style="display:none">
             <div id="progress-bar-fill" class="progress-bar-fill"></div>
         </div>
     </div>
 
-    <p id="poll-msg" class="hint" style="margin-top: 1em">页面每 3 秒自动刷新, 完成后自动跳转报告页…</p>
-    <p><a href="/jobs">← 历史列表</a></p>
+    <p id="poll-msg" class="hint" style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.8em;">
+        <span style="display:inline-block;width:6px;height:6px;background:var(--info);border-radius:50%;margin-right:.4em;vertical-align:middle;animation:pulse 1.4s ease-in-out infinite;"></span>
+        每 3 秒自动刷新, 完成后自动跳转报告页…
+    </p>
+    <p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.85em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
 </section>
 
 <script>
@@ -42,17 +47,17 @@
         document.getElementById("phase").textContent = PHASE_LABEL[j.phase] || (j.phase || "—");
         document.getElementById("summary").textContent = j.summary || "—";
 
-        // Anti-hack 计数
         const ahPass = j.anti_hack_pass || 0, ahFail = j.anti_hack_fail || 0;
         if (ahPass + ahFail > 0) {
             document.getElementById("anti-hack-line").innerHTML =
-                "Anti-hack: <strong>" + ahPass + " 通过</strong> / " + ahFail + " 失败 (共 " + (ahPass + ahFail) + ")";
+                "Anti-hack · <strong style='color:var(--ok);'>" + ahPass + " 通过</strong> · " +
+                (ahFail ? "<strong style='color:var(--fail);'>" + ahFail + " 失败</strong> · " : "") +
+                "共 " + (ahPass + ahFail);
         }
-        // 编译进度
         const cDone = j.compile_done || 0, cTotal = j.compile_total || 0;
         if (cTotal > 0) {
             document.getElementById("compile-line").innerHTML =
-                "编译评测: <strong>" + cDone + " / " + cTotal + "</strong>";
+                "编译评测 · <strong style='color:var(--ink);'>" + cDone + " / " + cTotal + "</strong>";
             const pct = Math.min(100, Math.round(cDone / cTotal * 100));
             document.getElementById("progress-bar-wrap").style.display = "block";
             document.getElementById("progress-bar-fill").style.width = pct + "%";
@@ -66,13 +71,12 @@
                 window.location.href = "/report/" + jobId;
             } else if (j.status === "failed") {
                 document.getElementById("poll-msg").innerHTML =
-                    "评测失败。<a href='/report/" + jobId + "'>查看错误详情</a>";
+                    "评测失败. <a href='/report/" + jobId + "' style='color:var(--accent);'>查看错误详情 →</a>";
             } else {
                 setTimeout(tick, 3000);
             }
         }).catch(e => { setTimeout(tick, 3000); });
     }
-    // 初始渲染一次 (从模板传过来的 job 数据)
     render({{ job | tojson }});
     if ("{{ job.status }}" !== "done") setTimeout(tick, 2000);
 })();

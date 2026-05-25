@@ -1,36 +1,66 @@
 {% extends "base.html" %}
-{% block title %}评测历史 — cann-bench eval{% endblock %}
+{% block title %}评测历史 — kernel evaluation{% endblock %}
 {% block content %}
 <section>
-    <h2>评测历史</h2>
+    <h2>评测历史 <small class="hint" style="font-family:var(--font-mono);font-size:.5em;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);margin-left:.5em;">/ submission ledger</small></h2>
     {% if not jobs %}
         <p class="hint">还没有评测记录。<a href="/">提交一个</a>。</p>
     {% else %}
+    <div class="filter-bar">
+        <div class="filter-search">
+            <input type="text" placeholder="搜索 别名 / 算子名 / Job ID…" autocomplete="off">
+        </div>
+        <div class="filter-meta">
+            <span class="count"></span>
+            <button type="button" class="filter-clear">清空筛选</button>
+        </div>
+        <div class="filter-chips">
+            <div class="chip-group">
+                <span class="chip-group-label">状态</span>
+                <span class="chip chip-info"   data-filter-key="status" data-filter-value="running"><span class="chip-dot"></span>running</span>
+                <span class="chip chip-ok"     data-filter-key="status" data-filter-value="done"><span class="chip-dot"></span>done</span>
+                <span class="chip chip-warn"   data-filter-key="status" data-filter-value="queued"><span class="chip-dot"></span>queued</span>
+                <span class="chip chip-fail"   data-filter-key="status" data-filter-value="failed"><span class="chip-dot"></span>failed</span>
+            </div>
+            <div class="chip-group">
+                <span class="chip-group-label">NPU</span>
+                {% set devs = jobs | map(attribute='device_id') | reject('none') | list | unique | sort %}
+                {% for d in devs %}
+                <span class="chip" data-filter-key="device" data-filter-value="{{ d }}">#{{ d }}</span>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
     <table class="jobs">
         <thead>
-            <tr><th>别名</th><th>Job ID</th><th>提交时间</th><th>状态</th><th>算子数</th><th>NPU 板</th><th>摘要</th><th></th></tr>
+            <tr><th>别名</th><th>Job ID</th><th>时间</th><th>状态</th><th>算子</th><th>NPU</th><th>摘要</th><th></th></tr>
         </thead>
         <tbody>
             {% for j in jobs %}
-            <tr>
+            <tr data-status="{{ j.status }}"
+                data-device="{{ j.device_id if j.device_id is not none else '' }}"
+                data-search="{{ (j.alias or '') }} {{ j.id }} {{ j.summary or '' }}">
                 <td>{% if j.alias %}<strong>{{ j.alias }}</strong>{% else %}<span class="hint">—</span>{% endif %}</td>
                 <td><code>{{ j.id }}</code></td>
-                <td>{{ j.created_at }}</td>
+                <td><span class="hint" style="font-family:var(--font-mono);font-size:.85em;">{{ j.created_at }}</span></td>
                 <td><span class="status status-{{ j.status }}">{{ j.status }}</span></td>
                 <td>{{ j.ops_count }}</td>
-                <td>{{ j.device_id if j.device_id is not none else "—" }}</td>
-                <td>{{ j.summary or "—" }}</td>
+                <td>{% if j.device_id is not none %}<code>#{{ j.device_id }}</code>{% else %}<span class="hint">—</span>{% endif %}</td>
+                <td><span style="font-family:var(--font-display);font-style:italic;">{{ j.summary or "—" }}</span></td>
                 <td>
                     {% if j.status == 'done' %}
-                        <a href="/report/{{ j.id }}">报告</a>
+                        <a href="/report/{{ j.id }}">报告 →</a>
                     {% else %}
-                        <a href="/jobs/{{ j.id }}">查看</a>
+                        <a href="/jobs/{{ j.id }}">查看 →</a>
                     {% endif %}
                 </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
+    <div class="filter-empty">没有匹配的提交。试着清空筛选或换个关键词。</div>
     {% endif %}
 </section>
+<script src="/static/filters.js" defer></script>
 {% endblock %}

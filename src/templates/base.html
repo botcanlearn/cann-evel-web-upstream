@@ -2,12 +2,18 @@
 <html lang="zh">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}kernel evaluation{% endblock %}</title>
     <link rel="stylesheet" href="/static/style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 </head>
 <body class="role-{{ service_role }}">
     <header>
-        <h1><a href="/">kernel evaluation</a> <span class="role-badge role-badge-{{ service_role }}">{{ service_label }}</span></h1>
+        <h1>
+            <a href="/">kernel<span style="font-style:italic;letter-spacing:-.02em;">·</span>evaluation</a>
+            <span class="role-badge role-badge-{{ service_role }}">{{ service_label }}</span>
+        </h1>
         <nav>
             {% if service_role == "human" %}
             <a href="/">提交</a>
@@ -15,6 +21,7 @@
             <a href="/">API 文档</a>
             {% endif %}
             <a href="/jobs">历史</a>
+            <a href="/api/v1/help" title="JSON API 文档">API</a>
         </nav>
     </header>
     <main>
@@ -23,9 +30,9 @@
     <footer>
         <small>
         {% if service_role == "agent" %}
-        Agent 专用. 只接 POST /api/v1/submit (curl/程序), 网页只用来看历史和报告.
+        <strong>Agent endpoint.</strong> Programmatic submissions only via <code>POST /api/v1/submit</code>. Browser is for history & report inspection.
         {% else %}
-        支持 <strong>MultiKernelBench</strong> (6 字符串) 和 <strong>CANN-Bench</strong> (4 字符串). 上传 .txt → 自动识别 → 编译 → 上板评测 → 出报告
+        <strong>Kernel evaluation service.</strong> Supports MultiKernelBench (6-string) and CANN-Bench (4-string). Upload <code>.txt</code> → auto-detect format → compile → NPU eval → report.
         {% endif %}
         </small>
     </footer>

@@ -1,29 +1,31 @@
 {% extends "base.html" %}
-{% block title %}报告 {{ job_id }} — cann-bench eval{% endblock %}
+{% block title %}报告 {{ job_id }} — kernel evaluation{% endblock %}
 {% block content %}
 <section class="card">
-    <h2>
+    <h2 style="margin-bottom:.2em">
         {% if job.alias %}{{ job.alias }}{% else %}评测报告{% endif %}
-        <small class="hint">— <code>{{ job_id }}</code></small>
-        <span class="badge {{ backend_css }}">{{ backend_label }}</span>
-        <span class="badge backend-unk">NPU {{ job.device_id if job.device_id is not none else "?" }}</span>
+        <span class="badge {{ backend_css }}" style="vertical-align:.3em;margin-left:.4em;font-size:.45em;">{{ backend_label }}</span>
+        <span class="badge backend-unk" style="vertical-align:.3em;font-size:.45em;">NPU #{{ job.device_id if job.device_id is not none else "?" }}</span>
     </h2>
+    <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.8em;letter-spacing:.04em;">
+        <code>{{ job_id }}</code> · {{ job.created_at }}
+    </p>
     <div class="summary">
-        <span class="badge ok">✅ 通过 {{ passed_n }}</span>
-        {% if anti_hack_fail_n %}<span class="badge fail">🛑 Anti-hack 失败 {{ anti_hack_fail_n }}</span>{% endif %}
-        {% if compile_fail_n %}<span class="badge fail">❌ 编译失败 {{ compile_fail_n }}</span>{% endif %}
-        {% if runtime_fail_n %}<span class="badge fail">❌ 运行时错误 {{ runtime_fail_n }}</span>{% endif %}
-        {% if accuracy_fail_n %}<span class="badge fail">❌ 精度不达标 {{ accuracy_fail_n }}</span>{% endif %}
-        {% if timeout_fail_n %}<span class="badge fail">⏱️ 评测超时 {{ timeout_fail_n }}</span>{% endif %}
-        {% if aborted_n %}<span class="badge warn">⚠️ 评测中断 {{ aborted_n }}</span>{% endif %}
+        <span class="badge ok">✓ 通过 {{ passed_n }}</span>
+        {% if anti_hack_fail_n %}<span class="badge fail">⊘ Anti-hack {{ anti_hack_fail_n }}</span>{% endif %}
+        {% if compile_fail_n %}<span class="badge fail">✗ 编译 {{ compile_fail_n }}</span>{% endif %}
+        {% if runtime_fail_n %}<span class="badge fail">✗ 运行 {{ runtime_fail_n }}</span>{% endif %}
+        {% if accuracy_fail_n %}<span class="badge fail">✗ 精度 {{ accuracy_fail_n }}</span>{% endif %}
+        {% if timeout_fail_n %}<span class="badge fail">◴ 超时 {{ timeout_fail_n }}</span>{% endif %}
+        {% if aborted_n %}<span class="badge warn">⚠ 中断 {{ aborted_n }}</span>{% endif %}
         <span class="total">总计 {{ total_n }} 个算子</span>
     </div>
-    <p class="hint">摘要: {{ summary }}</p>
+    <p class="hint" style="font-family:var(--font-display);font-style:italic;font-size:1.05em;color:var(--ink-2);margin-top:.6em;">{{ summary }}</p>
 </section>
 
 {% if crash_excerpt %}
 <section class="card">
-    <h3>⚠️ 评测过程中出现异常</h3>
+    <h3>⚠ 评测过程中出现异常</h3>
     <p class="hint">stdout 末 30 行, 完整日志见下方下载链接</p>
     <pre class="excerpt">{{ crash_excerpt }}</pre>
 </section>
@@ -38,12 +40,12 @@
             <span class="badge {{ op.backend_css }}">{{ op.backend_label }}</span>
             <code>{{ op.op }}</code>
             <span class="verdict">{{ op.verdict_label }}</span>
-            {% if op.duration_sec is not none %}<small class="hint">{{ "%.2f"|format(op.duration_sec) }}s</small>{% endif %}
+            {% if op.duration_sec is not none %}<small class="hint" style="font-family:var(--font-mono);">{{ "%.2f"|format(op.duration_sec) }}s</small>{% endif %}
             <span class="op-summary">{{ op.summary }}</span>
         </summary>
         <div class="op-body">
             {% if op.violations %}
-            <p class="hint">Anti-hack 校验:</p>
+            <h4>Anti-hack 校验</h4>
             <ul class="violations">
                 {% for v in op.violations %}
                 <li class="violation violation-{{ v.severity }}">
@@ -56,18 +58,24 @@
             </ul>
             {% endif %}
             {% if op.context %}
-            <p class="hint">错位附近源码 (>> 标行为出错位置, _quarantine 拷贝):</p>
+            <h4>错位附近源码</h4>
+            <p class="hint">>> 标行为出错位置 (来自 _quarantine 拷贝):</p>
             <pre class="excerpt">{{ op.context }}</pre>
             {% endif %}
             {% if op.case_total %}
-            <p class="hint">case 通过率: {{ op.case_pass }}/{{ op.case_total }}</p>
+            <h4>Case 通过率</h4>
+            <p style="font-family:var(--font-mono);font-size:1.05em;">
+                <strong>{{ op.case_pass }}</strong> / {{ op.case_total }}
+                <span class="hint">({{ "%.1f"|format(op.case_pass / op.case_total * 100) }}%)</span>
+            </p>
             {% endif %}
             {% if op.log_url %}
-            <p class="hint">详细日志: <a href="{{ op.log_url }}">📄 {{ op.op }}.log</a> (含 Begin build / Pybind / CANN 错误栈)</p>
+            <h4>详细日志</h4>
+            <p><a href="{{ op.log_url }}" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);font-family:var(--font-mono);font-size:.9em;">📄 {{ op.op }}.log</a> <span class="hint">含 build / Pybind / CANN 错误栈</span></p>
             {% endif %}
             {% if op.raw %}
             <details class="hint">
-                <summary>原始 eval 记录 (json)</summary>
+                <summary>原始 eval 记录 (JSON)</summary>
                 <pre class="excerpt">{{ op.raw }}</pre>
             </details>
             {% endif %}
@@ -78,16 +86,16 @@
 
 <section class="card">
     <h3>下载</h3>
-    <p class="hint">本次评测包含 <strong>{{ uploads_count }}</strong> 个上传的算子 .txt{% if quarantine_count %}, 其中 <strong>{{ quarantine_count }}</strong> 个编译失败 (源码已收集){% endif %}. 全部内容已打入下面的"完整打包", 不再逐项列.</p>
+    <p class="hint">本次评测包含 <strong style="color:var(--ink);">{{ uploads_count }}</strong> 个上传的算子 .txt{% if quarantine_count %}, 其中 <strong style="color:var(--fail);">{{ quarantine_count }}</strong> 个编译失败 (源码已收集){% endif %}. 全部内容已打入下面的"完整打包".</p>
     <ul class="downloads">
         {% for d in downloads %}
         <li {% if d.primary %}class="primary"{% endif %}>
             <a href="{{ d.url }}">{{ d.label }}</a>
-            <small>({{ d.size_kb }} KB)</small>
+            <small>{{ d.size_kb }} KB</small>
         </li>
         {% endfor %}
     </ul>
 </section>
 
-<p><a href="/jobs">← 历史列表</a></p>
+<p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.85em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>
 {% endblock %}
