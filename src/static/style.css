@@ -677,66 +677,227 @@ details.hint[open] summary { color: var(--ink); margin-bottom: var(--r2); }
     background: transparent;
 }
 
-.filter-chips {
+/* ===== filter dropdowns (multiselect with internal search) ===== */
+.filter-dropdowns {
     grid-column: 1 / -1;
     display: flex;
     flex-wrap: wrap;
-    gap: var(--r2) var(--r3);
-    align-items: center;
-    padding-top: var(--r2);
+    gap: var(--r2);
+    padding-top: var(--r3);
     border-top: 1px dashed var(--hairline);
 }
-.filter-chips .chip-group {
-    display: flex;
-    align-items: center;
-    gap: var(--r1);
-}
-.filter-chips .chip-group-label {
-    font-family: var(--font-mono);
-    font-size: 0.82rem;
-    color: var(--ink-3);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    margin-right: var(--r2);
-    font-weight: 600;
-}
 
-.chip {
+.filter-dd { position: relative; }
+.filter-dd-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 0.4em;
-    padding: 0.35em 0.85em;
+    gap: 0.5em;
+    padding: 0.45em 0.9em;
     background: var(--paper);
     border: 1px solid var(--hairline-strong);
     color: var(--ink-2);
     font-family: var(--font-mono);
-    font-size: 0.87em;
+    font-size: 0.88em;
     font-weight: 500;
+    letter-spacing: 0.04em;
+    text-transform: none;
     cursor: pointer;
     border-radius: 2px;
     transition: all .12s ease;
     user-select: none;
-    letter-spacing: 0.02em;
+    box-shadow: none;
 }
-.chip:hover {
+.filter-dd-trigger:hover {
     border-color: var(--ink);
     color: var(--ink);
+    background: var(--paper);
+    transform: none;
+    box-shadow: none;
 }
-.chip.is-active {
+.filter-dd.is-open .filter-dd-trigger {
     background: var(--ink);
     color: var(--paper);
     border-color: var(--ink);
 }
-.chip .chip-dot {
-    width: 6px; height: 6px; border-radius: 50%;
-    background: currentColor;
-    opacity: 0.55;
+.filter-dd.has-selection .filter-dd-trigger {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    border-color: var(--accent);
 }
-.chip.chip-ok.is-active     { background: var(--ok);   border-color: var(--ok); }
-.chip.chip-fail.is-active   { background: var(--fail); border-color: var(--fail); }
-.chip.chip-warn.is-active   { background: var(--warn); border-color: var(--warn); }
-.chip.chip-info.is-active   { background: var(--info); border-color: var(--info); }
-.chip.chip-accent.is-active { background: var(--accent); border-color: var(--accent); }
+.filter-dd-label { font-weight: 600; }
+.filter-dd-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.4em;
+    padding: 0 0.35em;
+    height: 1.4em;
+    background: var(--accent);
+    color: var(--paper);
+    border-radius: 2px;
+    font-size: 0.85em;
+    font-weight: 700;
+    line-height: 1;
+}
+.filter-dd.is-open .filter-dd-count {
+    background: var(--paper);
+    color: var(--ink);
+}
+.filter-dd-caret {
+    font-size: 0.7em;
+    margin-left: 0.1em;
+    transition: transform .15s ease;
+    opacity: 0.7;
+}
+.filter-dd.is-open .filter-dd-caret { transform: rotate(180deg); opacity: 1; }
+
+.filter-dd-panel {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    min-width: 16em;
+    max-width: 22em;
+    background: var(--paper-card);
+    border: 1px solid var(--ink);
+    border-radius: 2px;
+    box-shadow: 0 6px 24px -8px rgba(60, 40, 10, 0.35);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    animation: dd-pop .14s ease-out;
+}
+@keyframes dd-pop {
+    from { opacity: 0; transform: translateY(-4px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
+.filter-dd-search {
+    padding: var(--r2) var(--r3);
+    border-bottom: 1px solid var(--hairline);
+    background: var(--paper-deep);
+    position: relative;
+}
+.filter-dd-search::before {
+    content: '⌕';
+    position: absolute;
+    left: calc(var(--r3) + 0.5em);
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-3);
+    font-size: 0.95em;
+    pointer-events: none;
+}
+.filter-dd-search input {
+    width: 100%;
+    padding: 0.4em 0.55em 0.4em 1.9em;
+    font-size: 0.88em;
+    font-family: var(--font-mono);
+    background: var(--paper-card);
+    border: 1px solid var(--hairline-strong);
+    color: var(--ink);
+    border-radius: 2px;
+}
+.filter-dd-search input:focus { outline: none; border-color: var(--ink); }
+
+.filter-dd-options {
+    max-height: 18em;
+    overflow-y: auto;
+    padding: 4px 0;
+}
+.filter-dd-option {
+    display: flex;
+    align-items: center;
+    gap: 0.55em;
+    padding: 0.45em 0.85em;
+    cursor: pointer;
+    user-select: none;
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    color: var(--ink-2);
+    transition: background .1s ease;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.filter-dd-option:hover { background: var(--paper-deep); color: var(--ink); }
+.filter-dd-option.is-active { color: var(--ink); font-weight: 600; }
+.filter-dd-option.is-hidden { display: none; }
+
+.filter-dd-tick {
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--hairline-strong);
+    border-radius: 2px;
+    flex: 0 0 auto;
+    position: relative;
+    background: var(--paper-card);
+    transition: all .1s ease;
+}
+.filter-dd-option:hover .filter-dd-tick { border-color: var(--ink-3); }
+.filter-dd-option.is-active .filter-dd-tick {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.filter-dd-option.is-active .filter-dd-tick::after {
+    content: '';
+    position: absolute;
+    left: 3px; top: 0px;
+    width: 4px; height: 8px;
+    border: solid var(--paper);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.filter-dd-dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+}
+.filter-dd-dot.dot-ok     { background: var(--ok); }
+.filter-dd-dot.dot-fail   { background: var(--fail); }
+.filter-dd-dot.dot-warn   { background: var(--warn); }
+.filter-dd-dot.dot-info   { background: var(--info); }
+.filter-dd-dot.dot-accent { background: var(--accent); }
+
+.filter-dd-empty {
+    padding: var(--r4) var(--r3);
+    text-align: center;
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+}
+
+.filter-dd-foot {
+    padding: var(--r2) var(--r3);
+    border-top: 1px solid var(--hairline);
+    background: var(--paper-deep);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 0.78em;
+    color: var(--ink-3);
+}
+.filter-dd-foot button {
+    background: transparent;
+    border: 0;
+    color: var(--accent);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: inherit;
+    padding: 0.2em 0.4em;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-weight: 600;
+    box-shadow: none;
+}
+.filter-dd-foot button:hover {
+    color: var(--accent-deep);
+    background: transparent;
+    transform: none;
+    box-shadow: none;
+}
 
 .filter-empty {
     text-align: center;

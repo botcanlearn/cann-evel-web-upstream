@@ -14,21 +14,46 @@
             <span class="count"></span>
             <button type="button" class="filter-clear">清空筛选</button>
         </div>
-        <div class="filter-chips">
-            <div class="chip-group">
-                <span class="chip-group-label">状态</span>
-                <span class="chip chip-info"   data-filter-key="status" data-filter-value="running"><span class="chip-dot"></span>running</span>
-                <span class="chip chip-ok"     data-filter-key="status" data-filter-value="done"><span class="chip-dot"></span>done</span>
-                <span class="chip chip-warn"   data-filter-key="status" data-filter-value="queued"><span class="chip-dot"></span>queued</span>
-                <span class="chip chip-fail"   data-filter-key="status" data-filter-value="failed"><span class="chip-dot"></span>failed</span>
+        <div class="filter-dropdowns">
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">状态</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索状态…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="running" data-label="running"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-info"></span>running</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="done"    data-label="done"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-ok"></span>done</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="queued"  data-label="queued"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-warn"></span>queued</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="failed"  data-label="failed"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-fail"></span>failed</div>
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>多选</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
             </div>
-            <div class="chip-group">
-                <span class="chip-group-label">NPU</span>
-                {% set devs = jobs | map(attribute='device_id') | reject('none') | list | unique | sort %}
-                {% for d in devs %}
-                <span class="chip" data-filter-key="device" data-filter-value="{{ d }}">#{{ d }}</span>
-                {% endfor %}
+
+            {% set devs = jobs | map(attribute='device_id') | reject('none') | list | unique | sort %}
+            {% if devs %}
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">NPU</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索 NPU…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        {% for d in devs %}
+                        <div class="filter-dd-option" data-filter-key="device" data-filter-value="{{ d }}" data-label="#{{ d }} npu{{ d }}"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>NPU #{{ d }}</div>
+                        {% endfor %}
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>{{ devs|length }} 张卡</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
             </div>
+            {% endif %}
         </div>
     </div>
 

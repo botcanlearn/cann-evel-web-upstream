@@ -15,29 +15,68 @@
             <span class="count"></span>
             <button type="button" class="filter-clear">清空筛选</button>
         </div>
-        <div class="filter-chips">
-            <div class="chip-group">
-                <span class="chip-group-label">状态</span>
-                <span class="chip chip-info" data-filter-key="status" data-filter-value="running"><span class="chip-dot"></span>running</span>
-                <span class="chip chip-ok"   data-filter-key="status" data-filter-value="done"><span class="chip-dot"></span>done</span>
-                <span class="chip chip-warn" data-filter-key="status" data-filter-value="queued"><span class="chip-dot"></span>queued</span>
-                <span class="chip chip-fail" data-filter-key="status" data-filter-value="failed"><span class="chip-dot"></span>failed</span>
+        <div class="filter-dropdowns">
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">状态</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索状态…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="running" data-label="running"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-info"></span>running</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="done"    data-label="done"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-ok"></span>done</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="queued"  data-label="queued"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-warn"></span>queued</div>
+                        <div class="filter-dd-option" data-filter-key="status" data-filter-value="failed"  data-label="failed"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-fail"></span>failed</div>
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>多选</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
             </div>
-            <div class="chip-group">
-                <span class="chip-group-label">结果</span>
-                <span class="chip chip-ok"   data-filter-key="verdict" data-filter-value="passed">passed</span>
-                <span class="chip chip-fail" data-filter-key="verdict" data-filter-value="accuracy_fail">accuracy_fail</span>
-                <span class="chip chip-fail" data-filter-key="verdict" data-filter-value="compile_fail">compile_fail</span>
-                <span class="chip chip-warn" data-filter-key="verdict" data-filter-value="eval_aborted">eval_aborted</span>
-                <span class="chip chip-warn" data-filter-key="verdict" data-filter-value="anti_hack_fail">anti_hack_fail</span>
+
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">结果</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索 verdict…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="passed"         data-label="passed"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-ok"></span>passed</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="accuracy_fail"  data-label="accuracy_fail accuracy"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-fail"></span>accuracy_fail</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="compile_fail"   data-label="compile_fail compile"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-fail"></span>compile_fail</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="runtime_fail"   data-label="runtime_fail runtime"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-fail"></span>runtime_fail</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="timeout_fail"   data-label="timeout_fail timeout"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-warn"></span>timeout_fail</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="eval_aborted"   data-label="eval_aborted aborted"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-warn"></span>eval_aborted</div>
+                        <div class="filter-dd-option" data-filter-key="verdict" data-filter-value="anti_hack_fail" data-label="anti_hack_fail anti hack"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-warn"></span>anti_hack_fail</div>
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>多选</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
             </div>
-            <div class="chip-group">
-                <span class="chip-group-label">Agent</span>
-                {% set aliases = jobs | map(attribute='alias') | reject('none') | reject('equalto', '') | list | unique | sort %}
-                {% for a in aliases[:8] %}
-                <span class="chip chip-accent" data-filter-key="alias" data-filter-value="{{ a }}">{{ a }}</span>
-                {% endfor %}
+
+            {% set aliases = jobs | map(attribute='alias') | reject('none') | reject('equalto', '') | list | unique | sort %}
+            {% if aliases %}
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">Agent</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索 alias…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        {% for a in aliases %}
+                        <div class="filter-dd-option" data-filter-key="alias" data-filter-value="{{ a }}" data-label="{{ a|lower }}"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>{{ a }}</div>
+                        {% endfor %}
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>{{ aliases|length }} 个 agent</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
             </div>
+            {% endif %}
         </div>
     </div>
 
