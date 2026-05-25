@@ -1,10 +1,14 @@
-"""SQLite job state — single 'jobs' table, single connection per thread.
+"""SQLite job state — 'jobs' table + 'analysis_records' table.
 
 Schema:
-    jobs(id TEXT PK, created_at TEXT, status TEXT, summary TEXT, ops_count INT)
+    jobs(id TEXT PK, created_at TEXT, status TEXT, summary TEXT, ops_count INT, ...)
         status ∈ {'queued', 'running', 'done', 'failed'}
         summary: short one-line for /jobs list (e.g. "8/10 ops passed")
         ops_count: total ops in this submission (parsed at upload time)
+
+    analysis_records(id INTEGER PK AUTOINCREMENT, job_id TEXT, op_name TEXT, ...)
+        L2 归因分析每个 op 一条, 用于 /analysis 统计页 (累计 AI 调用数 / 成本 /
+        根因 top N / bucket 分布). 即使没启用 AI 也会写 (bucket+root_cause 由 L1 算).
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 _DATA_ROOT = os.environ.get("CANN_EVAL_DATA", "/app/data")
 DB_PATH = os.environ.get("CANN_EVAL_DB", os.path.join(_DATA_ROOT, "jobs.db"))
@@ -67,6 +71,36 @@ def _conn() -> sqlite3.Connection:
             c.execute("ALTER TABLE jobs ADD COLUMN op_name TEXT DEFAULT ''")
         # 给 group_id 加索引加速查 next version
         c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_group_id ON jobs(group_id)")
+
+        # L2 归因分析记录表
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS analysis_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                op_name TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                short_note TEXT,
+                ai_called INTEGER DEFAULT 0,
+                ai_cost_usd REAL DEFAULT 0.0,
+                ai_duration_s REAL DEFAULT 0.0,
+                hardware TEXT,
+                root_cause TEXT DEFAULT '',
+                first_error TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES jobs(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_analysis_job_id ON analysis_records(job_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_analysis_bucket ON analysis_records(bucket)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_analysis_created_at ON analysis_records(created_at)")
+
+        # analysis_records 表 ALTER 升级 (兼容老 db)
+        ar_cols = {row[1] for row in c.execute("PRAGMA table_info(analysis_records)").fetchall()}
+        if "root_cause" not in ar_cols:
+            c.execute("ALTER TABLE analysis_records ADD COLUMN root_cause TEXT DEFAULT ''")
+        if "first_error" not in ar_cols:
+            c.execute("ALTER TABLE analysis_records ADD COLUMN first_error TEXT DEFAULT ''")
+
         c.commit()
         _LOCAL.conn = c
     return _LOCAL.conn
@@ -207,3 +241,106 @@ def pop_queued() -> Optional[dict]:
     except sqlite3.Error:
         c.rollback()
         raise
+
+
+def delete_job(job_id: str) -> bool:
+    """删除 job 及关联的 analysis_records.
+
+    Returns True 如果删除成功, False 如果 job 不存在.
+    上层用 /jobs/<id>/delete 路由调.
+    """
+    c = _conn()
+    row = c.execute("SELECT id FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        return False
+    c.execute("DELETE FROM analysis_records WHERE job_id=?", (job_id,))
+    c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+    c.commit()
+    return True
+
+
+# ---------------- analysis_records helpers (L2) ---------------- #
+
+def save_analysis_record(
+    job_id: str,
+    op_name: str,
+    bucket: str,
+    short_note: str,
+    ai_called: bool,
+    ai_cost_usd: float = 0.0,
+    ai_duration_s: float = 0.0,
+    hardware: Optional[str] = None,
+    root_cause: Optional[str] = None,
+    first_error: Optional[str] = None,
+) -> None:
+    """L2 worker 处理完 job 后逐 op 调一次."""
+    c = _conn()
+    now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    c.execute(
+        "INSERT INTO analysis_records "
+        "(job_id, op_name, bucket, short_note, ai_called, ai_cost_usd, ai_duration_s, "
+        "hardware, root_cause, first_error, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (job_id, op_name, bucket, short_note, int(ai_called), float(ai_cost_usd),
+         float(ai_duration_s), hardware or "", root_cause or "", first_error or "", now),
+    )
+    c.commit()
+
+
+def list_analysis_records(limit: int = 200) -> List[dict]:
+    """最近 N 条归因记录, 倒序. /analysis 页面用."""
+    c = _conn()
+    rows = c.execute(
+        "SELECT id, job_id, op_name, bucket, short_note, ai_called, ai_cost_usd, "
+        "ai_duration_s, hardware, root_cause, first_error, created_at "
+        "FROM analysis_records ORDER BY created_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    cols = ("id", "job_id", "op_name", "bucket", "short_note", "ai_called",
+            "ai_cost_usd", "ai_duration_s", "hardware", "root_cause", "first_error",
+            "created_at")
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def get_analysis_stats() -> dict:
+    """汇总 /analysis 统计页要的数:
+       总数 / 最近 7d / bucket 分布 / 根因 top20 / AI 调用累计 + 总耗时 + 总成本.
+    """
+    from datetime import datetime, timedelta
+    c = _conn()
+    total = c.execute("SELECT COUNT(*) FROM analysis_records").fetchone()[0]
+
+    bucket_rows = c.execute(
+        "SELECT bucket, COUNT(*) FROM analysis_records GROUP BY bucket ORDER BY 2 DESC"
+    ).fetchall()
+    bucket_counts = {r[0]: r[1] for r in bucket_rows}
+
+    rc_rows = c.execute(
+        "SELECT root_cause, COUNT(*) FROM analysis_records "
+        "WHERE root_cause != '' GROUP BY root_cause ORDER BY 2 DESC LIMIT 20"
+    ).fetchall()
+    root_cause_counts = {r[0]: r[1] for r in rc_rows}
+
+    ai_row = c.execute(
+        "SELECT COUNT(*), COALESCE(SUM(ai_cost_usd), 0), COALESCE(SUM(ai_duration_s), 0) "
+        "FROM analysis_records WHERE ai_called=1"
+    ).fetchone()
+    ai_called_count, ai_total_cost, ai_total_duration = ai_row
+
+    week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    week_count = c.execute(
+        "SELECT COUNT(*) FROM analysis_records WHERE created_at >= ?", (week_ago,)
+    ).fetchone()[0]
+
+    latest = c.execute("SELECT MAX(created_at) FROM analysis_records").fetchone()[0]
+
+    return {
+        "total": total,
+        "week_count": week_count,
+        "latest_date": latest,
+        "bucket_counts": bucket_counts,
+        "root_cause_counts": root_cause_counts,
+        "ai_called_count": ai_called_count,
+        "ai_total_cost": round(ai_total_cost, 4),
+        "ai_total_duration": round(ai_total_duration, 1),
+    }
