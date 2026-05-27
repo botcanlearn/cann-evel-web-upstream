@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 
 VERDICT_BADGE = {
@@ -159,55 +159,31 @@ def load_result_json(job_dir: Path) -> Dict:
     return json.loads(p.read_text())
 
 
-def extract_single_op_verdict(job_dir: Path) -> Dict:
-    """Agent 单 op 提交快速提取关键字段, 给 jobs_agent.html 行渲染用.
+_EMPTY_VERDICT = {
+    "verdict": "", "backend": "", "compiled": None, "correctness": None,
+    "performance_ms": None, "case_pass": None, "case_total": None,
+    "score": None, "summary": "",
+}
 
-    Returns:
-        {
-            "verdict":         str,           # passed / accuracy_fail / compile_fail / ...
-            "backend":         str,           # mkb / cann_bench
-            "compiled":        bool|None,
-            "correctness":     bool|None,     # 全 case 通过为 True
-            "performance_ms":  float|None,    # MKB: perf.mean; cann-bench: 无直接对应, 留 None
-            "case_pass":       int|None,      # cann-bench: passed_cases
-            "case_total":      int|None,
-            "score":           float|None,    # cann-bench: 综合得分 (0-100)
-            "summary":         str,
-        }
-    没 result.json 时返空 verdict (用于 running/queued 行渲染).
 
-    两种 backend raw schema 完全不同, 这里做映射:
+def _map_op_to_verdict(o: Dict, default_backend: str = "") -> Dict:
+    """把 result.ops[i] 一个 op 的 raw 字段映射成 jobs 列表行用的 verdict_info.
+
+    两种 backend raw schema 完全不同:
       MKB raw:        {compiled, correctness, performance: {mean,...}, compile_info, ...}
       cann-bench raw: {rel_path, operator, total_cases, passed_cases, score, cases[], compilation_error?, ...}
     """
-    out = {
-        "verdict": "", "backend": "", "compiled": None, "correctness": None,
-        "performance_ms": None, "case_pass": None, "case_total": None,
-        "score": None, "summary": "",
-    }
-    p = job_dir / "result.json"
-    if not p.is_file():
-        return out
-    try:
-        d = json.loads(p.read_text())
-    except (json.JSONDecodeError, OSError):
-        return out
-    ops = d.get("ops") or []
-    if not ops:
-        return out
-    o = ops[0]   # 单 op 场景, 取第一个
+    out = dict(_EMPTY_VERDICT)
     out["verdict"] = o.get("verdict", "unknown")
     out["summary"] = o.get("summary", "")
-    out["backend"] = o.get("backend") or d.get("backend") or ""
+    out["backend"] = o.get("backend") or default_backend or ""
     # case_pass/case_total 是 web 内部统一字段, 两种 backend 都有
     out["case_pass"] = o.get("case_pass")
     out["case_total"] = o.get("case_total")
     raw = o.get("raw") or {}
 
     if out["backend"] == "cann_bench":
-        # cann-bench OperatorReport schema
         compile_err = raw.get("compilation_error")
-        # 没有 compilation_error 字段 (None or 缺) 视为编译通过
         out["compiled"] = (compile_err is None) if raw else None
         total = raw.get("total_cases")
         passed = raw.get("passed_cases")
@@ -215,16 +191,63 @@ def extract_single_op_verdict(job_dir: Path) -> Dict:
             out["correctness"] = (passed == total and total > 0)
         out["score"] = raw.get("score")
         # cann-bench 不直接吐 performance_ms; raw.avg_speedup 是相对 baseline 的比例
-        # 没意义直接当 ms, 留 None. 想看 case 级时间得遍历 raw.cases[].elapsed_us
+        # 留 None. 想看 case 级时间得遍历 raw.cases[].elapsed_us.
     else:
-        # MKB raw schema (default, 兼容老行为)
         out["compiled"] = raw.get("compiled")
         out["correctness"] = raw.get("correctness")
         perf = raw.get("performance")
-        # MKB performance 是 dict {mean, std, min, max, count} 或 None
         if isinstance(perf, dict):
             out["performance_ms"] = perf.get("mean")
         elif isinstance(perf, (int, float)):
             out["performance_ms"] = perf
 
     return out
+
+
+def extract_all_op_verdicts(job_dir: Path) -> List[Dict]:
+    """从 result.json 提取每个 op 的关键字段, 给 jobs 列表 (per-op 行) 渲染用.
+
+    Returns:
+        list of dicts, 每个 op 一个:
+            {
+                "op_name":         str,           # 来自 result.ops[i].op
+                "verdict":         str,           # passed / accuracy_fail / compile_fail / ...
+                "backend":         str,
+                "compiled":        bool|None,
+                "correctness":     bool|None,
+                "performance_ms":  float|None,
+                "case_pass":       int|None,
+                "case_total":      int|None,
+                "score":           float|None,
+                "summary":         str,
+            }
+        没 result.json 时返 []. 上层应该 fallback 渲染 1 行 (placeholder, 用 job.op_name).
+    """
+    p = job_dir / "result.json"
+    if not p.is_file():
+        return []
+    try:
+        d = json.loads(p.read_text())
+    except (json.JSONDecodeError, OSError):
+        return []
+    ops = d.get("ops") or []
+    default_backend = d.get("backend", "")
+    rows = []
+    for o in ops:
+        row = _map_op_to_verdict(o, default_backend)
+        row["op_name"] = o.get("op") or ""
+        rows.append(row)
+    return rows
+
+
+def extract_single_op_verdict(job_dir: Path) -> Dict:
+    """Backward-compat: 取第一个 op 的 verdict_info (不带 op_name).
+
+    新代码用 extract_all_op_verdicts.
+    """
+    rows = extract_all_op_verdicts(job_dir)
+    if not rows:
+        return dict(_EMPTY_VERDICT)
+    row = dict(rows[0])
+    row.pop("op_name", None)
+    return row

@@ -156,13 +156,29 @@ async def upload(
 
 @app.get("/jobs", response_class=HTMLResponse)
 def jobs_list(request: Request):
-    rows = db.list_jobs(limit=200)
-    if SERVICE_ROLE == "agent":
-        # 给每行附加单 op 提取的 verdict (compile/correctness/perf)
-        for r in rows:
-            job_dir = DATA_ROOT / "jobs" / r["id"]
-            r["verdict_info"] = report_render.extract_single_op_verdict(job_dir)
-        return templates.TemplateResponse(request, "jobs_agent.html", {"jobs": rows})
+    """Per-op view: 1 行 = 1 个 op 的结果. 多 op 一次提交 → 炸成 N 行共享 job 元信息.
+
+    没 result.json 的 (queued/running/早期失败) 渲染 1 个 placeholder 行, op_name
+    用 jobs 表里的 op_name (单 op 提交时有, 多 op 时空).
+    """
+    jobs = db.list_jobs(limit=200)
+    # 没 result.json 的 job 用同 shape 的占位 (模板访问 v.compiled / v.performance_ms 等)
+    empty_verdict = report_render.extract_single_op_verdict(DATA_ROOT / "__nonexistent__")
+    rows = []
+    for j in jobs:
+        job_dir = DATA_ROOT / "jobs" / j["id"]
+        per_op = report_render.extract_all_op_verdicts(job_dir)
+        if not per_op:
+            row = dict(j)
+            row["op_name"] = j.get("op_name") or ""
+            row["verdict_info"] = empty_verdict
+            rows.append(row)
+            continue
+        for v in per_op:
+            row = dict(j)
+            row["op_name"] = v.get("op_name") or j.get("op_name") or ""
+            row["verdict_info"] = v
+            rows.append(row)
     return templates.TemplateResponse(request, "jobs.html", {"jobs": rows})
 
 
