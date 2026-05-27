@@ -130,98 +130,9 @@ def pack_artifacts(job_dir: Path) -> Optional[Path]:
 
 # ---------------- cann-bench backend ---------------- #
 
-# cann-bench scan_interfaces 只看 cann_bench/__init__.py 里的 Python 函数,
-# 没 wrapper 的 op 即使 C++ 编译并 TORCH_LIBRARY_FRAGMENT 注册了 torch.ops.cann_bench.<op>
-# 也扫不到. web 协议只收 4 段 C++ 字符串, 这里从 plugin_src 解析 m.def schema 自动生成
-# Python wrapper 注入 __init__.py, 让协议对外保持 4 段不变.
-_WRAPPER_BEGIN = "# >>> cann-eval-web auto-injected wrapper >>>"
-_WRAPPER_END = "# <<< cann-eval-web auto-injected wrapper <<<"
-_SCHEMA_RE = re.compile(
-    r'm\s*\.\s*def\s*\(\s*"([a-z_][a-z_0-9]*)\s*\(([^)]*)\)\s*->[^"]*"\s*\)'
-)
-
-
-def _extract_schema(plugin_src: str) -> Optional[Tuple[str, List[str]]]:
-    """从 plugin_src 抽 m.def("op(args) -> ret") 注册.
-
-    返回 (op_name, [arg_name, ...]). 例:
-      m.def("sigmoid(Tensor x) -> Tensor")           → ('sigmoid', ['x'])
-      m.def("add(Tensor x, Tensor y) -> Tensor")     → ('add', ['x', 'y'])
-      m.def("exp(Tensor x, float base) -> Tensor")   → ('exp', ['x', 'base'])
-
-    返回 None 表示 plugin_src 里没找到合法 schema 注册.
-    """
-    m = _SCHEMA_RE.search(plugin_src)
-    if not m:
-        return None
-    op_name = m.group(1)
-    args_str = m.group(2).strip()
-    arg_names: List[str] = []
-    if args_str:
-        for part in args_str.split(","):
-            tokens = part.strip().split()
-            if not tokens:
-                continue
-            # 形如 "Tensor x" / "float base" / "int? n" → arg name 取最后一个 token
-            arg_names.append(tokens[-1])
-    return op_name, arg_names
-
-
-def _inject_python_wrapper(op_name: str, plugin_src: str) -> None:
-    """根据 plugin_src 的 m.def schema 往 cann-bench 工作目录的 cann_bench/__init__.py
-    追加 Python wrapper.
-
-    带 BEGIN/END 标记块, 同 op 重复注入会替换旧块 (幂等). 解析失败时跳过, 不抛.
-    """
-    schema = _extract_schema(plugin_src)
-    if schema is None:
-        return
-    schema_op, arg_names = schema
-    # plugin_src 里的 op 名优先, 跟 .txt 文件名 stem 不一致也按 plugin_src 走
-    # (跟 C++ 注册的 torch.ops.cann_bench.<schema_op> 对齐才能被调到)
-    if schema_op != op_name:
-        log.warning(
-            f"plugin schema op name '{schema_op}' != .txt stem '{op_name}', "
-            f"injecting Python wrapper for '{schema_op}'"
-        )
-
-    init_py = EXAMPLE_DIR / "cann_bench" / "__init__.py"
-    if not init_py.is_file():
-        return  # cann-bench example 没初始化, 跳过
-
-    args_sig = ", ".join(arg_names)
-    block = (
-        f"\n{_WRAPPER_BEGIN} op={schema_op}\n"
-        f"def {schema_op}({args_sig}):\n"
-        f"    return torch.ops.cann_bench.{schema_op}({args_sig})\n"
-        f"{_WRAPPER_END} op={schema_op}\n"
-    )
-
-    content = init_py.read_text()
-    # 同 op 老块先剔除 (幂等)
-    pat = re.compile(
-        rf"\n?{re.escape(_WRAPPER_BEGIN)} op={re.escape(schema_op)}\n.*?"
-        rf"{re.escape(_WRAPPER_END)} op={re.escape(schema_op)}\n",
-        re.DOTALL,
-    )
-    content = pat.sub("", content)
-    init_py.write_text(content + block)
-
-
-def _reset_python_wrappers() -> None:
-    """剔除 cann_bench/__init__.py 里所有 web 注入的 wrapper 块, 还原到 baseline."""
-    init_py = EXAMPLE_DIR / "cann_bench" / "__init__.py"
-    if not init_py.is_file():
-        return
-    content = init_py.read_text()
-    pat = re.compile(
-        rf"\n?{re.escape(_WRAPPER_BEGIN)} op=[a-z_][a-z_0-9]*\n.*?"
-        rf"{re.escape(_WRAPPER_END)} op=[a-z_][a-z_0-9]*\n",
-        re.DOTALL,
-    )
-    new_content = pat.sub("", content)
-    if new_content != content:
-        init_py.write_text(new_content)
+# cann-bench 的 examples/direct_launch_example/cann_bench/__init__.py 已经预注册了
+# 所有评测算子的 Python wrapper (透传到 torch.ops.cann_bench.<op>, 带 hasattr 守护
+# 只暴露 _C.so 实际编译进来的 op). web 这一侧不再碰 __init__.py, 协议层保持 4 段 C++.
 
 
 def reset_workspace_cb() -> None:
@@ -237,7 +148,6 @@ def reset_workspace_cb() -> None:
             shutil.rmtree(p)
     for p in EXAMPLE_DIR.glob("*.egg-info"):
         shutil.rmtree(p)
-    _reset_python_wrappers()
 
 
 def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
@@ -248,7 +158,6 @@ def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
     (base / "op_kernel" / f"{op_name}_launch.h").write_text(parts["launch_h_src"])
     (base / "op_plugin" / f"{op_name}_plugin.cpp").write_text(parts["plugin_src"])
     (base / "CMakeLists.txt").write_text(parts["cmake_src"])
-    _inject_python_wrapper(op_name, parts["plugin_src"])
     return base
 
 
