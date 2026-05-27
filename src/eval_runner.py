@@ -661,7 +661,7 @@ def _eval_cann_bench(
                 err_text = str(compile_err) + "\n" + (compile_errors_log.get(op_name, "") or "")
                 root, first_err = rc.extract_root_cause(err_text)
                 per_op.append({**common, "verdict": "compile_fail",
-                               "summary": str(compile_err)[:200],
+                               "summary": str(compile_err),
                                "context": ctx, "raw": rec,
                                "root_cause": root, "first_error": first_err,
                                "case_pass": 0, "case_total": 0})
@@ -669,7 +669,7 @@ def _eval_cann_bench(
             if subproc_fail:
                 root, first_err = rc.extract_root_cause(str(subproc_fail))
                 per_op.append({**common, "verdict": "eval_aborted",
-                               "summary": str(subproc_fail)[:200], "raw": rec,
+                               "summary": str(subproc_fail), "raw": rec,
                                "root_cause": root, "first_error": first_err,
                                "case_pass": 0, "case_total": 0})
                 continue
@@ -693,7 +693,7 @@ def _eval_cann_bench(
                 )
                 root, first_err = rc.extract_root_cause(err_msg) if err_msg else ("", "")
                 per_op.append({**common, "verdict": "accuracy_fail",
-                               "summary": (err_msg[:200] if err_msg
+                               "summary": (err_msg if err_msg
                                            else f"{passed_n}/{total_n} cases passed"),
                                "raw": rec,
                                "root_cause": root, "first_error": first_err,
@@ -706,7 +706,7 @@ def _eval_cann_bench(
             ctx = extract_error_context_cb(archive, op_name)
             root, first_err = rc.extract_root_cause(err)
             per_op.append({**common, "verdict": "compile_fail",
-                           "summary": err[:200], "context": ctx,
+                           "summary": err, "context": ctx,
                            "root_cause": root, "first_error": first_err,
                            "case_pass": 0, "case_total": 0})
         elif op_name in csrc_dirs:
@@ -723,7 +723,7 @@ def _eval_cann_bench(
             else:
                 verdict = "eval_aborted"
             per_op.append({**common, "verdict": verdict,
-                           "summary": hint[:200],
+                           "summary": hint,
                            "root_cause": root, "first_error": first_err,
                            "case_pass": 0, "case_total": 0})
         else:

@@ -129,13 +129,13 @@ def extract_root_cause(err_text: str) -> Tuple[str, str]:
                 # 拿包含 pattern 的具体一行做 first_error
                 for line in err_text.splitlines():
                     if pattern.lower() in line.lower():
-                        return root_cause, line.strip()[:200]
+                        return root_cause, line.strip()
                 return root_cause, pattern
 
     # 未命中已知模式, 尝试抓第一个含 error 的行
     for line in err_text.splitlines():
         low = line.lower()
         if "error:" in low or "runtimeerror" in low or "fatal" in low:
-            return "其他低频错误", line.strip()[:200]
+            return "其他低频错误", line.strip()
 
-    return "其他低频错误", err_text.strip().splitlines()[0][:200] if err_text.strip() else ""
+    return "其他低频错误", err_text.strip().splitlines()[0] if err_text.strip() else ""
