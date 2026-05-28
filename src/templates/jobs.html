@@ -1,6 +1,13 @@
 {% extends "base.html" %}
 {% block title %}提交历史 — kernel evaluation{% endblock %}
 {% block content %}
+<style>
+  /* jobs 表: 单元格不换行; 长文本 (实验/算子) 用省略号截断, hover 看全名 */
+  table.jobs-agent th, table.jobs-agent td { white-space: nowrap; }
+  table.jobs-agent .trunc { display:inline-block; max-width:13ch; overflow:hidden;
+      text-overflow:ellipsis; white-space:nowrap; vertical-align:bottom; }
+  table.jobs-agent .trunc-op { max-width:20ch; }
+</style>
 <section>
     <h2>提交历史 <small class="hint" style="font-family:var(--font-mono);font-size:.55em;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin-left:.5em;vertical-align:.3em;">/ submission ledger</small></h2>
     <p class="hint">每行 = 一次提交里的一个算子结果. 同 alias 同算子的多次提交按 <code>v0/v1/v2…</code> 自动分版本.</p>
@@ -16,6 +23,44 @@
             <button type="button" class="filter-clear">清空筛选</button>
         </div>
         <div class="filter-dropdowns">
+            {% set aliases = jobs | map(attribute='alias') | reject('none') | reject('equalto', '') | list | unique | sort %}
+            {% if aliases %}
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">实验</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索 alias…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        {% for a in aliases %}
+                        <div class="filter-dd-option" data-filter-key="alias" data-filter-value="{{ a }}" data-label="{{ a|lower }}"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>{{ a }}</div>
+                        {% endfor %}
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>{{ aliases|length }} 个实验</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
+            </div>
+            {% endif %}
+
+            <div class="filter-dd">
+                <button type="button" class="filter-dd-trigger">
+                    <span class="filter-dd-label">bench</span>
+                    <span class="filter-dd-count" hidden>0</span>
+                    <span class="filter-dd-caret">▾</span>
+                </button>
+                <div class="filter-dd-panel" hidden>
+                    <div class="filter-dd-search"><input type="text" placeholder="搜索 bench…" autocomplete="off"></div>
+                    <div class="filter-dd-options">
+                        <div class="filter-dd-option" data-filter-key="bench" data-filter-value="cann_bench" data-label="cann-bench cann_bench"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>cann-bench</div>
+                        <div class="filter-dd-option" data-filter-key="bench" data-filter-value="mkb" data-label="AKB mkb"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>AKB</div>
+                    </div>
+                    <div class="filter-dd-empty" hidden>无匹配</div>
+                    <div class="filter-dd-foot"><span>多选</span><button type="button" class="filter-dd-clear">清除</button></div>
+                </div>
+            </div>
+
             <div class="filter-dd">
                 <button type="button" class="filter-dd-trigger">
                     <span class="filter-dd-label">状态</span>
@@ -77,27 +122,6 @@
                 </div>
             </div>
             {% endif %}
-
-            {% set aliases = jobs | map(attribute='alias') | reject('none') | reject('equalto', '') | list | unique | sort %}
-            {% if aliases %}
-            <div class="filter-dd">
-                <button type="button" class="filter-dd-trigger">
-                    <span class="filter-dd-label">提交者</span>
-                    <span class="filter-dd-count" hidden>0</span>
-                    <span class="filter-dd-caret">▾</span>
-                </button>
-                <div class="filter-dd-panel" hidden>
-                    <div class="filter-dd-search"><input type="text" placeholder="搜索 alias…" autocomplete="off"></div>
-                    <div class="filter-dd-options">
-                        {% for a in aliases %}
-                        <div class="filter-dd-option" data-filter-key="alias" data-filter-value="{{ a }}" data-label="{{ a|lower }}"><span class="filter-dd-tick"></span><span class="filter-dd-dot dot-accent"></span>{{ a }}</div>
-                        {% endfor %}
-                    </div>
-                    <div class="filter-dd-empty" hidden>无匹配</div>
-                    <div class="filter-dd-foot"><span>{{ aliases|length }} 个提交者</span><button type="button" class="filter-dd-clear">清除</button></div>
-                </div>
-            </div>
-            {% endif %}
         </div>
     </div>
 
@@ -105,13 +129,14 @@
         <thead>
             <tr>
                 <th>时间</th>
-                <th>提交者</th>
+                <th>实验</th>
+                <th>bench</th>
                 <th>算子</th>
                 <th>版本</th>
                 <th>状态</th>
                 <th>编译</th>
-                <th>精度 / case</th>
-                <th>性能<small class="hint" style="font-weight:400;text-transform:none;letter-spacing:0;"> ms / score</small></th>
+                <th>精度</th>
+                <th>得分/耗时</th>
                 <th>NPU</th>
                 <th></th>
             </tr>
@@ -122,12 +147,18 @@
             <tr
                 data-status="{{ j.status }}"
                 data-verdict="{{ v.verdict or '' }}"
+                data-bench="{{ v.backend or '' }}"
                 data-alias="{{ j.alias or '' }}"
                 data-device="{{ j.device_id if j.device_id is not none else '' }}"
                 data-search="{{ j.alias or '' }} {{ j.op_name or '' }} {{ j.id }} {{ v.summary or '' }}">
                 <td><span class="hint" style="font-family:var(--font-mono);font-size:.9em;">{{ j.created_at }}</span></td>
-                <td>{% if j.alias %}<strong>{{ j.alias }}</strong>{% else %}<span class="hint">—</span>{% endif %}</td>
-                <td><code>{{ j.op_name or "?" }}</code></td>
+                <td>{% if j.alias %}<strong class="trunc" title="{{ j.alias }}">{{ j.alias }}</strong>{% else %}<span class="hint">—</span>{% endif %}</td>
+                <td>
+                {% if v.backend == "cann_bench" %}<span class="badge backend-cb">cann-bench</span>
+                {% elif v.backend == "mkb" %}<span class="badge backend-mkb">AKB</span>
+                {% else %}<span class="hint">—</span>{% endif %}
+                </td>
+                <td><code class="trunc trunc-op" title="{{ j.op_name or '' }}">{{ j.op_name or "?" }}</code></td>
                 <td>{% if j.version is not none %}<span class="version-tag">v{{ j.version }}</span>{% else %}<span class="hint">—</span>{% endif %}</td>
                 <td><span class="status status-{{ j.status }}">{{ j.status }}</span></td>
 
@@ -153,7 +184,7 @@
                 <td>
                 {% if v.backend == "cann_bench" and v.score is not none %}
                   <strong style="font-family:var(--font-mono);">{{ "%.1f"|format(v.score) }}</strong><small class="hint">/100</small>
-                {% elif v.performance_ms is not none %}<span style="font-family:var(--font-mono);">{{ "%.3f"|format(v.performance_ms) }}</span>
+                {% elif v.performance_ms is not none %}<span style="font-family:var(--font-mono);">{{ "%.3f"|format(v.performance_ms) }}</span><small class="hint"> ms</small>
                 {% else %}<span class="hint">—</span>{% endif %}
                 </td>
 
