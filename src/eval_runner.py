@@ -172,13 +172,18 @@ def _decode_proc_output(data) -> str:
 
 
 def run_eval_cb(device_id: int, case_id: Optional[int] = None, timeout: int = 1800) -> Dict:
+    # 性能采集默认开 (speedup / 综合得分里性能那 50 分都靠它; baseline 见
+    # cann-bench data/stanford_baseline.json)。想关 (例如给 agent 多轮 try 提速)
+    # 设 CANN_EVAL_NO_PERF=true。
+    no_perf = os.environ.get("CANN_EVAL_NO_PERF", "false").lower() in ("1", "true", "yes")
+    perf_flag = "--no-perf " if no_perf else ""
     cmd_str = (
         f"source {CANN_SET_ENV} && "
         f"cd {CANN_BENCH_REPO} && "
         f"pip uninstall -y cann_bench cann_bench_golden 2>&1 | tail -1; "
         f"bash scripts/run_evaluation.sh "
         f"--source-dir examples/direct_launch_example "
-        f"--no-perf --device-id {device_id}"
+        f"{perf_flag}--device-id {device_id}"
     )
     if case_id is not None:
         cmd_str += f" --case-id {case_id}"
