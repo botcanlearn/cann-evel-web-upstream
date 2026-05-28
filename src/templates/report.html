@@ -1,6 +1,17 @@
 {% extends "base.html" %}
 {% block title %}报告 {{ job_id }} — kernel evaluation{% endblock %}
 {% block content %}
+<style>
+  .metric-row { display:flex; flex-wrap:wrap; gap:.6em 1.4em; margin:.4em 0 .2em; }
+  .metric { display:flex; flex-direction:column; line-height:1.25; }
+  .metric .m-label { font-size:.7em; letter-spacing:.08em; text-transform:uppercase; color:var(--ink-3); }
+  .metric .m-val { font-family:var(--font-mono); font-size:1.15em; color:var(--ink); }
+  .metric .m-note { font-size:.68em; color:var(--ink-faint); }
+  table.case-table { width:100%; border-collapse:collapse; font-family:var(--font-mono); font-size:.82em; margin-top:.4em; }
+  table.case-table th, table.case-table td { text-align:left; padding:.18em .5em; border-bottom:1px solid var(--accent-soft); white-space:nowrap; }
+  table.case-table th { color:var(--ink-3); font-weight:600; font-size:.92em; }
+  table.case-table td.bad { color:var(--accent-deep); }
+</style>
 <section class="card">
     <h2 style="margin-bottom:.2em">
         {% if job.alias %}{{ job.alias }}{% else %}评测报告{% endif %}
@@ -62,7 +73,86 @@
             <p class="hint">>> 标行为出错位置 (来自 _quarantine 拷贝):</p>
             <pre class="excerpt">{{ op.context }}</pre>
             {% endif %}
-            {% if op.case_total %}
+            {# 评测指标 — 按 backend 分块 #}
+            {% if op.backend == "cann_bench" %}
+            <h4>评测指标 <small class="hint">cann-bench</small></h4>
+            <div class="metric-row">
+                {% set score = op.score if op.score is number else (op.raw.score if op.raw else None) %}
+                {% if score is number %}
+                <div class="metric">
+                    <span class="m-label">综合得分</span>
+                    <span class="m-val">{{ "%.1f"|format(score) }}<small class="hint"> /100</small></span>
+                    <span class="m-note">编译 0.2 · 精度 0.3 · 性能 0.5</span>
+                </div>
+                {% endif %}
+                {% if op.case_total %}
+                <div class="metric">
+                    <span class="m-label">精度用例</span>
+                    <span class="m-val">{{ op.case_pass }}/{{ op.case_total }}</span>
+                    <span class="m-note">{{ "%.1f"|format(op.case_pass / op.case_total * 100) }}% 通过</span>
+                </div>
+                {% endif %}
+                {% set asp = op.raw.avg_speedup if op.raw else None %}
+                {% if asp is number and asp > 0 %}
+                <div class="metric">
+                    <span class="m-label">平均加速比</span>
+                    <span class="m-val">{{ "%.2f"|format(asp) }}×</span>
+                    <span class="m-note">vs baseline</span>
+                </div>
+                {% endif %}
+            </div>
+            {% if op.raw and op.raw.cases %}
+            <details class="hint" style="margin-top:.3em;">
+                <summary>逐 case 明细 ({{ op.raw.cases|length }})</summary>
+                <table class="case-table">
+                    <thead><tr><th>case</th><th>状态</th><th>dtype</th><th>MARE</th><th>MERE</th><th>加速比</th></tr></thead>
+                    <tbody>
+                    {% for c in op.raw.cases %}
+                    {% set meta = (c.accuracy.metadata if c.accuracy else None) or {} %}
+                    <tr>
+                        <td><code>{{ c.case_id }}</code></td>
+                        <td>{% if c.status == 'success' %}<span class="badge ok">✓</span>{% else %}<span class="badge fail">✗</span>{% endif %}</td>
+                        <td>{{ meta.dtype or '—' }}</td>
+                        <td {% if meta.mare is number and meta.mare > 0 %}class="bad"{% endif %}>{{ "%.2e"|format(meta.mare) if meta.mare is number else '—' }}</td>
+                        <td {% if meta.mere is number and meta.mere > 0 %}class="bad"{% endif %}>{{ "%.2e"|format(meta.mere) if meta.mere is number else '—' }}</td>
+                        <td>{{ "%.2f"|format(c.speedup) ~ '×' if c.speedup is number and c.speedup > 0 else '—' }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </details>
+            {% endif %}
+
+            {% elif op.backend == "mkb" %}
+            <h4>评测指标 <small class="hint">AKB</small></h4>
+            <div class="metric-row">
+                <div class="metric">
+                    <span class="m-label">编译</span>
+                    <span class="m-val">{% if op.raw.compiled %}<span class="badge ok">✓</span>{% else %}<span class="badge fail">✗</span>{% endif %}</span>
+                </div>
+                <div class="metric">
+                    <span class="m-label">正确性</span>
+                    <span class="m-val">{% if op.raw.correctness %}<span class="badge ok">✓</span>{% else %}<span class="badge fail">✗</span>{% endif %}</span>
+                </div>
+                {% set perf = op.raw.performance if op.raw else None %}
+                <div class="metric">
+                    <span class="m-label">性能</span>
+                    <span class="m-val">
+                    {% if perf is mapping and perf.mean is number %}{{ "%.3f"|format(perf.mean) }}<small class="hint"> ms</small>{% if perf.std is number %} <small class="hint">±{{ "%.3f"|format(perf.std) }}</small>{% endif %}
+                    {% elif perf is number %}{{ "%.3f"|format(perf) }}<small class="hint"> ms</small>
+                    {% else %}<span class="hint">—</span>{% endif %}
+                    </span>
+                    {% if perf is mapping and perf.count is number %}<span class="m-note">{{ perf.count }} 次采集</span>{% endif %}
+                </div>
+                {% if op.case_total %}
+                <div class="metric">
+                    <span class="m-label">精度用例</span>
+                    <span class="m-val">{{ op.case_pass }}/{{ op.case_total }}</span>
+                </div>
+                {% endif %}
+            </div>
+
+            {% elif op.case_total %}
             <h4>Case 通过率</h4>
             <p style="font-family:var(--font-mono);font-size:1.05em;">
                 <strong>{{ op.case_pass }}</strong> / {{ op.case_total }}
