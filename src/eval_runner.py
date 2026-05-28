@@ -287,6 +287,55 @@ def extract_error_context_cb(job_archive_dir: Path, op: str, lines_around: int =
     return "\n".join(snippet)
 
 
+# ---------------- 错误上下文提取 (给 agent 上板反馈用) ---------------- #
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ERROR_TOKEN_RE = re.compile(r"error", re.IGNORECASE)
+
+
+def extract_all_error_windows(text: str, ctx_lines: int = 10,
+                              max_total_chars: int = 6000) -> str:
+    """匹配 text 里所有含 'error' 的行 (忽略大小写), 各取上下 ctx_lines 行,
+    重叠/相邻区间合并后拼接返回。空文本或无命中返回 ""。
+
+    给 try_kernel 上板反馈用 —— 比单行 first_error 完整, 又靠区间合并 + 总长上限
+    避免把整篇日志灌进 agent 上下文 (默认上限 ~6KB ≈ 1900 token)。
+    """
+    if not text:
+        return ""
+    text = _ANSI_RE.sub("", text)
+    lines = text.splitlines()
+    hits = [i for i, ln in enumerate(lines) if _ERROR_TOKEN_RE.search(ln)]
+    if not hits:
+        return ""
+    ranges: List[List[int]] = []
+    for i in hits:
+        lo, hi = max(0, i - ctx_lines), min(len(lines) - 1, i + ctx_lines)
+        if ranges and lo <= ranges[-1][1] + 1:
+            ranges[-1][1] = max(ranges[-1][1], hi)
+        else:
+            ranges.append([lo, hi])
+    chunks = ["\n".join(lines[lo:hi + 1]) for lo, hi in ranges]
+    out = "\n  ...\n".join(chunks)
+    if len(out) > max_total_chars:
+        out = out[:max_total_chars] + "\n...[truncated]"
+    return out
+
+
+def _read_compile_logs(archive: Path) -> str:
+    """读 archive/_compile_logs 下所有 compile_round_*.log 拼起来 (完整编译日志)。"""
+    d = archive / "_compile_logs"
+    if not d.is_dir():
+        return ""
+    parts = []
+    for log in sorted(d.glob("compile_round_*.log")):
+        try:
+            parts.append(log.read_text(errors="replace"))
+        except OSError:
+            pass
+    return "\n".join(parts)
+
+
 # ---------------- MKB backend ---------------- #
 
 def _mkb_out_dir() -> Path:
@@ -730,6 +779,33 @@ def _eval_cann_bench(
             per_op.append({**common, "verdict": "unknown",
                            "summary": "op disappeared (neither built nor quarantined)",
                            "case_pass": 0, "case_total": 0})
+
+    # 给每个 op 附加 score / pass_rate (cann-bench 报告里有) + error_context
+    # (完整日志里所有含 error 的行 ±10 行). 给 agent 上板反馈更详细。
+    full_compile_log = _read_compile_logs(archive)
+    eval_stdout_text = eval_result.get("stdout", "") or ""
+    for o in per_op:
+        raw = o.get("raw") or {}
+        if isinstance(raw, dict):
+            if raw.get("score") is not None:
+                o["score"] = raw.get("score")
+            if raw.get("pass_rate") is not None:
+                o["pass_rate"] = raw.get("pass_rate")
+        if o["verdict"] == "passed":
+            continue
+        # 选最完整的错误文本源: 编译类用完整编译日志, 其余优先该 op 失败 case 的
+        # error_msg, 兜底 eval stdout。
+        if o["verdict"] in ("compile_fail", "build_aborted"):
+            src = full_compile_log or o.get("summary", "")
+        else:
+            cases = raw.get("cases") or [] if isinstance(raw, dict) else []
+            msgs = [c.get("error_msg", "") for c in cases
+                    if isinstance(c, dict) and c.get("status") == "failed"
+                    and c.get("error_msg")]
+            src = "\n".join(msgs) or eval_stdout_text or o.get("summary", "")
+        ctx = extract_all_error_windows(src)
+        if ctx:
+            o["error_context"] = ctx
 
     passed = sum(1 for o in per_op if o["verdict"] == "passed")
     reset_workspace_cb()
