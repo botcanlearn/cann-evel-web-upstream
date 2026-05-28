@@ -101,6 +101,7 @@ docker run -d --name cann-eval-web --privileged --net=host --shm-size=100g \
     -v /dev/shm:/dev/shm \
     -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /root/.cache:/root/.cache \
+    -v <DATA_ROOT>/cann-eval-web/src:/app/src \
     -e CANN_EVAL_PORT=8765 -e SERVICE_ROLE=human \
     -e PUBLIC_BASE_URL=http://<host>:8765 \
     -e PEER_BASE_URL=http://<host>:8766 \
@@ -117,7 +118,7 @@ docker run -d --name cann-eval-web --privileged --net=host --shm-size=100g \
 
 ```bash
 docker run -d --name cann-eval-web-agent --privileged --net=host --shm-size=100g \
-    ... (设备 + 卷同上) ...
+    ... (设备 + 卷同上, 包含 -v <DATA_ROOT>/cann-eval-web/src:/app/src) ...
     -e CANN_EVAL_PORT=8766 -e SERVICE_ROLE=agent \
     -e PUBLIC_BASE_URL=http://<host>:8766 \
     -e PEER_BASE_URL=http://<host>:8765 \
@@ -129,6 +130,26 @@ docker run -d --name cann-eval-web-agent --privileged --net=host --shm-size=100g
     -e CANN_EVAL_TIMEOUT_SEC=2400 \
     cann-eval-web:latest
 ```
+
+#### 首次启动: 装 web 依赖 (若 base image 缺包)
+
+如果用的 base image **不是** 通过 §3 `docker build` 出来的 `cann-eval-web:latest` (例如直接复用 `agent-bench` / 含 CANN 但不带 fastapi 的 base), 起容器后先进去装一次:
+
+```bash
+docker exec -it <container_name> bash
+
+# 国内/华为云 pip mirror (海外环境跳过这三行)
+pip3 config --user set global.index https://repo.huaweicloud.com/repository/pypi
+pip3 config --user set global.index-url https://repo.huaweicloud.com/repository/pypi/simple
+pip3 config --user set global.trusted-host repo.huaweicloud.com
+
+pip3 install -r /data/z00949579/eval/cann-evel-web/requirements.txt   # 路径换成你 bind-mount 的实际位置
+exit
+
+docker restart <container_name>
+```
+
+只需做一次. 装好的包写在容器的 fs layer 里, `docker restart` 不会丢. **但 `docker rm` 后重新 `docker run` 需要再装一遍** (或先 `docker commit <container> <new-image-tag>` 把装好包的容器存成新 image, 之后 `docker run` 用这个新 tag).
 
 #### 环境变量参考
 
@@ -166,8 +187,9 @@ curl -s http://<host>:8766/api/v1/help | head -20
 ### 6. 后续运维
 
 - **看日志**: `docker logs cann-eval-web` / `docker logs cann-eval-web-agent`
-- **重启 (代码不动, 改 env)**: `docker stop && docker rm` 然后重跑 `docker run` 命令 (改 env)
-- **升级代码**: `cd <DATA_ROOT>/cann-eval-web && git pull` → 重 build image → stop+rm 老容器 → 重启
+- **改 env**: `docker stop && docker rm` 然后重跑 `docker run` 命令 (改 env). env 是 `docker run` 时定的, restart 改不了
+- **升级 web 代码 (Python only)**: `cd <DATA_ROOT>/cann-eval-web && git pull && docker restart <container>` — 容器里 `/app/src` 是 host 的 bind mount, restart 重新 exec uvicorn 就拿到新代码. **不需要重 build image, 不需要 stop+rm**
+- **升级 web 依赖 (requirements.txt 变了)**: 需要重 build image → stop+rm → 重 run (因为依赖装在 image layer 里)
 - **升级 AKB 规则**: `cd <DATA_ROOT>/AscendCKernelBench && git pull` (人服务用) + agent 那份同操作. 不需要重启容器, web 通过 subprocess 调即时拿新规则
 - **历史数据**: 落在 `<DATA_ROOT>/data/jobs/` 和 `<DATA_ROOT>/data_agent/jobs/`, 清掉/归档前先停容器
 
