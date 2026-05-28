@@ -336,6 +336,43 @@ def _read_compile_logs(archive: Path) -> str:
     return "\n".join(parts)
 
 
+def _format_failed_cases(raw: Dict, fallback_text: str = "",
+                         max_cases: int = 15, max_total_chars: int = 6000) -> str:
+    """列出该 op 所有 status==failed 的 case (case_id + error_msg 压成一行)。
+
+    给 accuracy/runtime 失败用: 精度报错是结构化的 case 信息 (含 dtype +
+    MERE/MARE/阈值), 但 cann-bench 用中文 "精度不达标:" 描述, 不含 "error" 词,
+    所以不能走 extract_all_error_windows (会 grep 落空). 这里直接列**全部**失败
+    case (而非只第一个), agent 一眼能看出失败是否聚类 (同 dtype / 同输入区间)。
+    没有结构化 cases 时退回 fallback_text (eval stdout) 的 error 窗口。
+    """
+    cases = raw.get("cases") or [] if isinstance(raw, dict) else []
+    failed = [c for c in cases
+              if isinstance(c, dict) and c.get("status") == "failed"]
+    if not failed:
+        return extract_all_error_windows(fallback_text)
+    # 按 error_msg 去重: 大量 case 同样错 (例如输出类型全错 NoneType) 时只列一次 +
+    # case 列表, 不重复刷屏; 不同错的逐条列 (agent 才能看清聚类)。dict 保插入序 (py3.7+)。
+    groups: Dict[str, List[str]] = {}
+    for c in failed:
+        cid = str(c.get("case_id", "?"))
+        emsg = re.sub(r"\s*\n\s*", " ", (c.get("error_msg") or "").strip()) or "(failed, no msg)"
+        groups.setdefault(emsg, []).append(cid)
+    lines = []
+    for emsg, cids in list(groups.items())[:max_cases]:
+        if len(cids) == 1:
+            lines.append(f"case[{cids[0]}]: {emsg}")
+        else:
+            shown = ", ".join(cids[:5]) + (f", +{len(cids) - 5} more" if len(cids) > 5 else "")
+            lines.append(f"case[{shown}] ({len(cids)} cases, same error): {emsg}")
+    out = "\n".join(lines)
+    if len(groups) > max_cases:
+        out += f"\n... (+{len(groups) - max_cases} more distinct errors)"
+    if len(out) > max_total_chars:
+        out = out[:max_total_chars] + "\n...[truncated]"
+    return out
+
+
 # ---------------- MKB backend ---------------- #
 
 def _mkb_out_dir() -> Path:
@@ -793,17 +830,13 @@ def _eval_cann_bench(
                 o["pass_rate"] = raw.get("pass_rate")
         if o["verdict"] == "passed":
             continue
-        # 选最完整的错误文本源: 编译类用完整编译日志, 其余优先该 op 失败 case 的
-        # error_msg, 兜底 eval stdout。
         if o["verdict"] in ("compile_fail", "build_aborted"):
-            src = full_compile_log or o.get("summary", "")
+            # 编译类: 完整编译日志里所有 error 行 ±10 (英文 error: 诊断)
+            ctx = extract_all_error_windows(full_compile_log or o.get("summary", ""))
         else:
-            cases = raw.get("cases") or [] if isinstance(raw, dict) else []
-            msgs = [c.get("error_msg", "") for c in cases
-                    if isinstance(c, dict) and c.get("status") == "failed"
-                    and c.get("error_msg")]
-            src = "\n".join(msgs) or eval_stdout_text or o.get("summary", "")
-        ctx = extract_all_error_windows(src)
+            # accuracy/runtime: 列出该 op 全部失败 case (case_id + dtype + MERE/MARE/阈值),
+            # 而不是只显示第一个 — agent 才能看清失败是否聚类。
+            ctx = _format_failed_cases(raw, fallback_text=eval_stdout_text)
         if ctx:
             o["error_context"] = ctx
 
