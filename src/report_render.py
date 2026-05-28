@@ -55,6 +55,10 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
             "duration_sec": raw.get("duration_sec"),
             "failure_stage": raw.get("failure_stage"),
             "log_url": log_url,
+            # 预格式化原始 eval JSON: indent + ensure_ascii=False 让中文 error_msg
+            # 直接可读 (jinja 的 tojson 会把中文转成 \uXXXX). 模板优先用这个。
+            "raw_pretty": (json.dumps(o.get("raw"), indent=2, ensure_ascii=False,
+                                      default=str) if o.get("raw") else None),
         })
 
     # available downloads — 精简列表, 用户上传的 .txt 和每个失败 op 的源码都打进

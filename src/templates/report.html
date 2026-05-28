@@ -17,6 +17,7 @@
         {% if job.alias %}{{ job.alias }}{% else %}评测报告{% endif %}
         <span class="badge {{ backend_css }}" style="vertical-align:.3em;margin-left:.4em;font-size:.45em;">{{ backend_label }}</span>
         <span class="badge backend-unk" style="vertical-align:.3em;font-size:.45em;">NPU #{{ job.device_id if job.device_id is not none else "?" }}</span>
+        {% for o in ops[:4] %}<span class="badge" style="vertical-align:.3em;font-size:.45em;font-family:var(--font-mono);background:var(--accent-soft);color:var(--accent-deep);border-color:var(--accent);margin-left:.15em;">{{ o.op }}</span>{% endfor %}{% if ops|length > 4 %}<span class="hint" style="vertical-align:.45em;font-size:.5em;">+{{ ops|length - 4 }}</span>{% endif %}
     </h2>
     <p class="hint" style="margin-top:0;font-family:var(--font-mono);font-size:.95em;letter-spacing:.04em;">
         <code>{{ job_id }}</code> · {{ job.created_at }}
@@ -52,7 +53,10 @@
             <code>{{ op.op }}</code>
             <span class="verdict">{{ op.verdict_label }}</span>
             {% if op.duration_sec is not none %}<small class="hint" style="font-family:var(--font-mono);">{{ "%.2f"|format(op.duration_sec) }}s</small>{% endif %}
-            <span class="op-summary">{{ op.summary }}</span>
+            {# 摘要行放聚合 (通过比例); 失败细节看下面逐 case 表, 不再贴第一个 case 的原始错误。
+               没有 case 的 (编译失败/中断) 才保留 summary 当唯一速览。 #}
+            {% if op.case_total %}<span class="op-summary">{{ op.case_pass }}/{{ op.case_total }} 用例通过</span>
+            {% elif op.summary %}<span class="op-summary">{{ op.summary | truncate(80) }}</span>{% endif %}
         </summary>
         <div class="op-body">
             {% if op.violations %}
@@ -105,21 +109,35 @@
             <details class="hint" style="margin-top:.3em;">
                 <summary>逐 case 明细 ({{ op.raw.cases|length }})</summary>
                 <table class="case-table">
-                    <thead><tr><th>case</th><th>状态</th><th>dtype</th><th>MARE</th><th>MERE</th><th>加速比</th></tr></thead>
+                    <thead><tr><th>case</th><th>状态</th><th>dtype</th><th>精度</th><th>性能 <small class="hint">(通过才有)</small></th></tr></thead>
                     <tbody>
                     {% for c in op.raw.cases %}
-                    {% set meta = (c.accuracy.metadata if c.accuracy else None) or {} %}
+                    {% set acc = c.accuracy or {} %}
+                    {% set meta = acc.metadata or {} %}
+                    {% set ok = c.status == 'success' %}
+                    {% set emsg = acc.error_msg or c.error_msg %}
                     <tr>
                         <td><code>{{ c.case_id }}</code></td>
-                        <td>{% if c.status == 'success' %}<span class="badge ok">✓</span>{% else %}<span class="badge fail">✗</span>{% endif %}</td>
+                        <td>{% if ok %}<span class="badge ok">✓</span>{% else %}<span class="badge fail">✗</span>{% endif %}</td>
                         <td>{{ meta.dtype or '—' }}</td>
-                        <td {% if meta.mare is number and meta.mare > 0 %}class="bad"{% endif %}>{{ "%.2e"|format(meta.mare) if meta.mare is number else '—' }}</td>
-                        <td {% if meta.mere is number and meta.mere > 0 %}class="bad"{% endif %}>{{ "%.2e"|format(meta.mere) if meta.mere is number else '—' }}</td>
-                        <td>{{ "%.2f"|format(c.speedup) ~ '×' if c.speedup is number and c.speedup > 0 else '—' }}</td>
+                        {# 精度: 通过=达标; 失败=精度超阈(mare/mere) 或 输出结构错(error_msg) #}
+                        <td class="{% if not ok %}bad{% endif %}" style="white-space:normal;">
+                            {% if ok %}<span class="hint">达标</span>
+                            {% elif (meta.mare is number and meta.mare > 0) or (meta.mere is number and meta.mere > 0) %}MARE {{ "%.2e"|format(meta.mare) if meta.mare is number else '?' }} / MERE {{ "%.2e"|format(meta.mere) if meta.mere is number else '?' }}{% if acc.threshold is number and acc.threshold > 0 %} <small class="hint">(阈值 {{ "%.1e"|format(acc.threshold) }})</small>{% endif %}
+                            {% elif emsg %}{{ emsg | truncate(70) }}
+                            {% else %}失败{% endif %}
+                        </td>
+                        {# 性能: 仅通过的 case 有意义; cann-bench 给了 perf_score(SOL)/speedup/elapsed 才显示 #}
+                        <td style="white-space:nowrap;">
+                            {% if not ok %}<span class="hint">—</span>
+                            {% elif c.speedup is number and c.speedup > 0 %}<strong>{{ "%.2f"|format(c.speedup) }}×</strong> <small class="hint">{% if c.elapsed_us is number and c.elapsed_us > 0 %}{{ "%.1f"|format(c.elapsed_us) }}µs{% endif %}{% if c.perf_score is number %} · SOL {{ "%.2f"|format(c.perf_score) }}{% endif %}</small>
+                            {% else %}<span class="hint">性能未采集</span>{% endif %}
+                        </td>
                     </tr>
                     {% endfor %}
                     </tbody>
                 </table>
+                <p class="hint" style="margin:.3em 0 0;font-size:.78em;">精度: 通过=达标; 失败显示 MARE/MERE 超阈 或 输出结构错误原因。性能: 仅通过 case 有意义 = speedup× (· 实测µs · SOL-Score), 未采集 = profiler 没出数。失败的 case 不看时间。</p>
             </details>
             {% endif %}
 
@@ -166,7 +184,7 @@
             {% if op.raw %}
             <details class="hint">
                 <summary>原始 eval 记录 (JSON)</summary>
-                <pre class="excerpt">{{ op.raw }}</pre>
+                <pre class="excerpt" style="max-height:28em;overflow:auto;white-space:pre;tab-size:2;">{{ op.raw_pretty or (op.raw | tojson(indent=2)) }}</pre>
             </details>
             {% endif %}
         </div>
