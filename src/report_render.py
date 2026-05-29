@@ -86,9 +86,14 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
     _add("artifacts/_compile_logs/compile_round_2.log", "编译日志 round 2")
     _add("result.json", "聚合结果 result.json")
 
-    # 用户上传的 .txt 数, 给一个总数提示 (不逐项链接)
+    # 用户上传的 kernel .txt: op 数不多时逐个直链 (单 op 版本化 job 最常见, 方便直接拿那一版
+    # 源码); op 多 (如 40) 时只给总数提示走打包, 避免下拉超长。
     uploads_dir = job_dir / "uploads"
-    uploads_count = len(list(uploads_dir.glob("*.txt"))) if uploads_dir.is_dir() else 0
+    upload_txts = sorted(uploads_dir.glob("*.txt")) if uploads_dir.is_dir() else []
+    uploads_count = len(upload_txts)
+    if uploads_count <= 10:
+        for tx in upload_txts:
+            _add(f"uploads/{tx.name}", f"⬇ kernel 源码: {tx.name}")
     # 失败 op 源码数, 同样只给统计
     quarantine = job_archive / "_quarantine"
     quarantine_count = sum(
