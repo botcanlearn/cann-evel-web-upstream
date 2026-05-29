@@ -221,6 +221,38 @@ def list_jobs(limit: int = 200) -> list[dict]:
      "group_id", "version", "op_name"), r)) for r in rows]
 
 
+_JOB_COLS = ("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
+             "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
+             "group_id", "version", "op_name")
+_JOB_COLS_SQL = ", ".join(_JOB_COLS)
+
+
+def list_aliases() -> list[dict]:
+    """所有非空实验名 (alias) + 各自 job 数, 按最近一次提交倒序。给实验报告选择器用。"""
+    c = _conn()
+    rows = c.execute(
+        "SELECT alias, COUNT(*) AS n, MAX(created_at) AS last FROM jobs "
+        "WHERE alias IS NOT NULL AND alias != '' "
+        "GROUP BY alias ORDER BY last DESC"
+    ).fetchall()
+    return [{"alias": r[0], "count": r[1], "last": r[2]} for r in rows]
+
+
+def jobs_by_aliases(aliases: list[str]) -> list[dict]:
+    """取一组实验名下的所有 job (任意状态), 按 created_at 倒序。空列表则返 []。"""
+    aliases = [a for a in (aliases or []) if a]
+    if not aliases:
+        return []
+    c = _conn()
+    placeholders = ", ".join("?" for _ in aliases)
+    rows = c.execute(
+        f"SELECT {_JOB_COLS_SQL} FROM jobs WHERE alias IN ({placeholders}) "
+        f"ORDER BY created_at DESC",
+        aliases,
+    ).fetchall()
+    return [dict(zip(_JOB_COLS, r)) for r in rows]
+
+
 def pop_queued() -> Optional[dict]:
     """Atomically grab one queued job and mark it running.
 

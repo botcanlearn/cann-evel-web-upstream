@@ -1,0 +1,162 @@
+"""实验报告聚合: 给定一个或多个实验名 (alias), 跨 job 汇总统计。
+
+口径 (mode):
+  - "best": 同一实验内每个算子只保留最优版本 (score 最高, 并列取最新 created_at),
+            总任务数 = 去重算子数, 反映该实验最终达到的水平。
+  - "all":  每次提交都算一条 (含所有 v0/v1/v2 重试), 总任务数 = 提交总数。
+
+每个口径都给: 总任务数 / 编译成功数 / 精度完全正确数 / 精度通过 case 百分比 /
+平均得分 (+ 通过数), 并可按 level1~4 分级。数据真相源是各 job 的 result.json
+(经 report_render.extract_all_op_verdicts 解析), 不是 db。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from . import db, report_render
+
+# 没有 level (非 cann_bench, 或 rel_path 缺失) 的算子归到这一档
+_NO_LEVEL = "其他"
+_LEVEL_ORDER = ["level1", "level2", "level3", "level4", _NO_LEVEL]
+
+
+def _blank_stats() -> dict:
+    return {
+        "total": 0,            # 总任务数 (op 记录条数)
+        "compiled": 0,         # 编译成功数
+        "fully_correct": 0,    # 精度完全正确数 (passed_cases == total_cases)
+        "passed": 0,           # verdict == 'passed' 的数
+        "case_pass": 0,        # 通过 case 累计
+        "case_total": 0,       # 总 case 累计
+        "score_sum": 0.0,      # 有分的 score 累加
+        "score_n": 0,          # 有分的算子数 (算平均用)
+    }
+
+
+def _accumulate(stats: dict, rec: dict) -> None:
+    stats["total"] += 1
+    if rec.get("compiled") is True:
+        stats["compiled"] += 1
+    if rec.get("correctness") is True:
+        stats["fully_correct"] += 1
+    if rec.get("verdict") == "passed":
+        stats["passed"] += 1
+    cp, ct = rec.get("case_pass"), rec.get("case_total")
+    if isinstance(cp, int) and isinstance(ct, int) and ct > 0:
+        stats["case_pass"] += cp
+        stats["case_total"] += ct
+    score = rec.get("score")
+    if isinstance(score, (int, float)):
+        stats["score_sum"] += float(score)
+        stats["score_n"] += 1
+
+
+def _finalize(stats: dict) -> dict:
+    """补上百分比 / 平均分等派生字段, 返回模板直接用的 dict。"""
+    out = dict(stats)
+    total = stats["total"]
+    out["compiled_pct"] = (stats["compiled"] / total * 100) if total else 0.0
+    out["fully_correct_pct"] = (stats["fully_correct"] / total * 100) if total else 0.0
+    out["passed_pct"] = (stats["passed"] / total * 100) if total else 0.0
+    out["case_pass_pct"] = (stats["case_pass"] / stats["case_total"] * 100) if stats["case_total"] else 0.0
+    out["avg_score"] = (stats["score_sum"] / stats["score_n"]) if stats["score_n"] else None
+    return out
+
+
+def _collect_records(job_dirs_with_meta: List[tuple], data_root: Path) -> List[dict]:
+    """把每个 job 的 result.json 炸成 per-op 记录, 附上 job 元信息 (alias/version/时间)。"""
+    records: List[dict] = []
+    for job in job_dirs_with_meta:
+        job_dir = data_root / "jobs" / job["id"]
+        verdicts = report_render.extract_all_op_verdicts(job_dir)
+        for v in verdicts:
+            op = v.get("op_name") or job.get("op_name") or ""
+            records.append({
+                "op_name": op,
+                "level": v.get("level") or _NO_LEVEL,
+                "verdict": v.get("verdict"),
+                "compiled": v.get("compiled"),
+                "correctness": v.get("correctness"),
+                "case_pass": v.get("case_pass"),
+                "case_total": v.get("case_total"),
+                "score": v.get("score"),
+                "alias": job.get("alias") or "",
+                "version": job.get("version"),
+                "created_at": job.get("created_at") or "",
+                "job_id": job.get("id"),
+            })
+    return records
+
+
+def _dedup_best(records: List[dict]) -> List[dict]:
+    """每个算子只留最优: score 最高 (None 视作 -1), 并列取 created_at 最新。"""
+    best: Dict[str, dict] = {}
+    for r in records:
+        key = r["op_name"]
+        cur = best.get(key)
+        if cur is None:
+            best[key] = r
+            continue
+        rs = r["score"] if isinstance(r["score"], (int, float)) else -1.0
+        cs = cur["score"] if isinstance(cur["score"], (int, float)) else -1.0
+        if (rs, r["created_at"]) > (cs, cur["created_at"]):
+            best[key] = r
+    return list(best.values())
+
+
+def _stats_with_levels(records: List[dict]) -> dict:
+    """对一组记录算总体 + 分级统计。"""
+    overall = _blank_stats()
+    by_level: Dict[str, dict] = {}
+    for r in records:
+        _accumulate(overall, r)
+        lvl = r.get("level") or _NO_LEVEL
+        by_level.setdefault(lvl, _blank_stats())
+        _accumulate(by_level[lvl], r)
+    levels = [
+        {"level": lvl, **_finalize(by_level[lvl])}
+        for lvl in _LEVEL_ORDER if lvl in by_level
+    ]
+    return {"overall": _finalize(overall), "levels": levels}
+
+
+def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
+    """主入口: 返回模板渲染用的报告结构。
+
+    Returns:
+        {
+          "mode": "best"|"all",
+          "aliases": [...],                  # 选中的实验名
+          "experiments": [                   # 每个实验一项
+              {"alias": str, "overall": {...}, "levels": [{...}]}
+          ],
+          "combined": {"overall": {...}, "levels": [{...}]},  # 选中实验合并总览
+        }
+    """
+    mode = "all" if mode == "all" else "best"
+    jobs = db.jobs_by_aliases(aliases)
+
+    # 按 alias 分组
+    by_alias: Dict[str, List[dict]] = {a: [] for a in aliases}
+    for j in jobs:
+        by_alias.setdefault(j.get("alias") or "", []).append(j)
+
+    experiments = []
+    all_records: List[dict] = []
+    for alias in aliases:
+        recs = _collect_records(by_alias.get(alias, []), data_root)
+        if mode == "best":
+            recs = _dedup_best(recs)
+        all_records.extend(recs)
+        experiments.append({"alias": alias, **_stats_with_levels(recs)})
+
+    # combined: best 模式下跨实验同名算子再去重一次 (全局最优), all 模式直接合并
+    combined_records = _dedup_best(all_records) if mode == "best" else all_records
+
+    return {
+        "mode": mode,
+        "aliases": aliases,
+        "experiments": experiments,
+        "combined": _stats_with_levels(combined_records),
+    }

@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block title %}实验报告 — kernel evaluation{% endblock %}
+
+{# ---- 一行统计的 <td> 单元格 (总体/分级共用) ---- #}
+{% macro metric_cells(s) %}
+    <td style="font-family:var(--font-mono);font-weight:700;color:var(--ink);text-align:right;">{{ s.total }}</td>
+    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.compiled }}</span> <small class="hint">{{ "%.0f"|format(s.compiled_pct) }}%</small></td>
+    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.fully_correct }}</span> <small class="hint">{{ "%.0f"|format(s.fully_correct_pct) }}%</small></td>
+    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ "%.1f"|format(s.case_pass_pct) }}%</span> <small class="hint">{{ s.case_pass }}/{{ s.case_total }}</small></td>
+    <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if s.avg_score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(s.avg_score) if s.avg_score is not none else "—" }}</td>
+    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.passed }}</span> <small class="hint">{{ "%.0f"|format(s.passed_pct) }}%</small></td>
+{% endmacro %}
+
+{% macro stats_table_head() %}
+    <thead><tr>
+        <th>实验 / 分级</th>
+        <th style="text-align:right;">总任务数</th>
+        <th style="text-align:right;">编译成功</th>
+        <th style="text-align:right;">精度全对</th>
+        <th style="text-align:right;">case 通过率</th>
+        <th style="text-align:right;">平均得分</th>
+        <th style="text-align:right;">verdict 通过</th>
+    </tr></thead>
+{% endmacro %}
+
+{% block content %}
+<section>
+    <h2>实验报告 <small class="hint" style="font-family:var(--font-mono);font-size:.55em;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin-left:.5em;vertical-align:.3em;">/ experiment analytics</small></h2>
+    <p class="hint">按实验名 (alias) 跨 job 聚合统计, 方便全局分析。数据来自各 job 的 result.json。</p>
+
+    {# ---------------- 选择器 ---------------- #}
+    <section class="card">
+        <form method="get" action="/experiments">
+            <h3>选择实验 <small class="hint">({{ all_aliases|length }} 个)</small></h3>
+            {% if all_aliases %}
+            <div style="display:flex;flex-wrap:wrap;gap:var(--r2);margin:var(--r3) 0;">
+                {% for a in all_aliases %}
+                <label style="display:inline-flex;align-items:center;gap:.5em;padding:.4em .8em;background:var(--paper-card);border:1px solid var(--hairline-strong);border-radius:2px;cursor:pointer;font-size:.92em;">
+                    <input type="checkbox" name="alias" value="{{ a.alias }}" {{ "checked" if a.alias in selected else "" }}>
+                    <span style="font-family:var(--font-mono);color:var(--ink);">{{ a.alias }}</span>
+                    <small class="hint">{{ a.count }} job</small>
+                </label>
+                {% endfor %}
+            </div>
+            <div style="display:flex;align-items:center;gap:var(--r4);margin-top:var(--r3);flex-wrap:wrap;">
+                <div style="display:inline-flex;gap:var(--r3);align-items:center;">
+                    <span class="hint" style="font-family:var(--font-mono);text-transform:uppercase;font-size:.75rem;letter-spacing:.1em;">口径</span>
+                    <label style="display:inline-flex;align-items:center;gap:.4em;cursor:pointer;">
+                        <input type="radio" name="mode" value="best" {{ "checked" if mode != "all" else "" }}>
+                        <span>每算子取最优版本</span>
+                    </label>
+                    <label style="display:inline-flex;align-items:center;gap:.4em;cursor:pointer;">
+                        <input type="radio" name="mode" value="all" {{ "checked" if mode == "all" else "" }}>
+                        <span>统计所有提交</span>
+                    </label>
+                </div>
+                <button type="submit" class="btn">生成报告</button>
+            </div>
+            {% else %}
+            <p class="hint">还没有带 alias 的 job — 提交时填实验名 (或 cpk-gen 用 --alias) 后才会出现。</p>
+            {% endif %}
+        </form>
+    </section>
+
+    {% if report %}
+    {% set c = report.combined.overall %}
+    {# ---------------- 总览 HERO ---------------- #}
+    <div style="display:flex;align-items:baseline;gap:var(--r3);margin:var(--r4) 0 var(--r2);">
+        <h3 style="margin:0;">总览</h3>
+        <span class="badge {{ 'warn' if mode == 'all' else 'ok' }}">{{ "所有提交" if mode == "all" else "每算子最优" }}</span>
+        <span class="hint">{{ report.aliases|length }} 个实验合并 · {{ report.aliases|join(", ") }}</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--r3);margin-bottom:var(--r4);">
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">总任务数</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ c.total }}</div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">编译成功</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ c.compiled }}<small style="font-size:.4em;color:var(--ink-3);margin-left:.2em;">{{ "%.0f"|format(c.compiled_pct) }}%</small></div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">精度全对</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ c.fully_correct }}<small style="font-size:.4em;color:var(--ink-3);margin-left:.2em;">{{ "%.0f"|format(c.fully_correct_pct) }}%</small></div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">case 通过率</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--ink);line-height:1.1;margin-top:.2em;">{{ "%.1f"|format(c.case_pass_pct) }}<small style="font-size:.4em;color:var(--ink-3);margin-left:.1em;">%</small></div>
+            <div class="hint" style="font-size:.82em;margin-top:.3em;">{{ c.case_pass }}/{{ c.case_total }} cases</div>
+        </div>
+        <div class="card" style="margin:0;padding:var(--r4);">
+            <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">平均得分</div>
+            <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--accent);line-height:1.1;margin-top:.2em;">{{ "%.2f"|format(c.avg_score) if c.avg_score is not none else "—" }}</div>
+        </div>
+    </div>
+
+    {# ---------------- 各实验对比 ---------------- #}
+    <section>
+        <h3>各实验对比 <small class="hint">/ 总体</small></h3>
+        <table class="jobs">
+            {{ stats_table_head() }}
+            <tbody>
+            {% for e in report.experiments %}
+                <tr>
+                    <td><span style="font-family:var(--font-mono);color:var(--ink);font-weight:600;">{{ e.alias }}</span></td>
+                    {{ metric_cells(e.overall) }}
+                </tr>
+            {% endfor %}
+            {% if report.experiments|length > 1 %}
+                <tr style="border-top:2px solid var(--hairline-strong);background:var(--paper-deep);">
+                    <td><strong style="color:var(--ink);">合计 (去重)</strong></td>
+                    {{ metric_cells(report.combined.overall) }}
+                </tr>
+            {% endif %}
+            </tbody>
+        </table>
+        <p class="hint" style="margin-top:var(--r2);">
+            {% if mode == "all" %}口径: 统计所有提交 (含 v0/v1/v2 重试), 总任务数 = 提交总数。
+            {% else %}口径: 每个算子取最优版本 (score 最高, 并列取最新), 总任务数 = 去重算子数。"合计" 行跨实验同名算子再去重一次。{% endif %}
+        </p>
+    </section>
+
+    {# ---------------- 分级统计 (合并) ---------------- #}
+    {% if report.combined.levels %}
+    <section>
+        <h3>分级统计 <small class="hint">/ 合并所有选中实验</small></h3>
+        <table class="jobs">
+            {{ stats_table_head() }}
+            <tbody>
+            {% for lv in report.combined.levels %}
+                <tr>
+                    <td><span class="badge backend-mkb">{{ lv.level }}</span></td>
+                    {{ metric_cells(lv) }}
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+
+    {# ---------------- 每个实验的分级钻取 ---------------- #}
+    {% for e in report.experiments %}
+        {% if e.levels %}
+        <details class="card" style="margin-top:var(--r3);">
+            <summary style="cursor:pointer;font-weight:600;color:var(--ink);">{{ e.alias }} · 分级明细 <small class="hint">({{ e.overall.total }} 任务)</small></summary>
+            <table class="jobs" style="margin-top:var(--r3);">
+                {{ stats_table_head() }}
+                <tbody>
+                {% for lv in e.levels %}
+                    <tr>
+                        <td><span class="badge backend-mkb">{{ lv.level }}</span></td>
+                        {{ metric_cells(lv) }}
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </details>
+        {% endif %}
+    {% endfor %}
+
+    {% elif selected %}
+    <p class="hint" style="margin-top:var(--r4);">选中的实验没有可统计的结果 (可能还没跑完 / 没有 result.json)。</p>
+    {% endif %}
+</section>
+{% endblock %}

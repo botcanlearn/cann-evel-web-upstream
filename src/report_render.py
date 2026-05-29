@@ -6,6 +6,7 @@ result + on-disk archive paths → template context.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Dict, List
 
@@ -166,8 +167,16 @@ def load_result_json(job_dir: Path) -> Dict:
 _EMPTY_VERDICT = {
     "verdict": "", "backend": "", "compiled": None, "correctness": None,
     "performance_ms": None, "case_pass": None, "case_total": None,
-    "score": None, "summary": "",
+    "score": None, "summary": "", "rel_path": "", "level": "",
 }
+
+
+def _level_from_rel_path(rel_path: str) -> str:
+    """从 cann-bench rel_path (如 'level1/sigmoid') 取 level 段; 取不到返 ''。"""
+    if not rel_path:
+        return ""
+    head = rel_path.split("/", 1)[0].strip().lower()
+    return head if re.fullmatch(r"level[1-4]", head) else ""
 
 
 def _map_op_to_verdict(o: Dict, default_backend: str = "") -> Dict:
@@ -194,6 +203,8 @@ def _map_op_to_verdict(o: Dict, default_backend: str = "") -> Dict:
         if total is not None and passed is not None:
             out["correctness"] = (passed == total and total > 0)
         out["score"] = raw.get("score")
+        out["rel_path"] = raw.get("rel_path") or ""
+        out["level"] = _level_from_rel_path(out["rel_path"])
         # cann-bench 不直接吐 performance_ms; raw.avg_speedup 是相对 baseline 的比例
         # 留 None. 想看 case 级时间得遍历 raw.cases[].elapsed_us.
     else:

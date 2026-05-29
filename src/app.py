@@ -17,12 +17,12 @@ import threading
 from pathlib import Path
 from typing import List
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import anti_hack, db, report_render, worker
+from . import anti_hack, db, experiment_report, report_render, worker
 
 DATA_ROOT = Path(os.environ.get("CANN_EVAL_DATA", "/app/data"))
 DEFAULT_DEVICE_ID = int(os.environ.get("EVAL_NPU_DEVICE_ID", "0"))
@@ -224,6 +224,30 @@ def analysis_stats_page(request: Request):
     records = db.list_analysis_records(limit=200)
     return templates.TemplateResponse(request, "analysis.html",
                                        {"stats": stats, "records": records})
+
+
+@app.get("/experiments", response_class=HTMLResponse)
+def experiments_page(
+    request: Request,
+    alias: List[str] = Query(default=[]),
+    mode: str = "best",
+):
+    """实验报告: 选一个或多个实验名 (alias) → 跨 job 聚合统计 (全局分析).
+
+    mode=best (每算子取最优版本去重, 默认) | all (统计所有提交含重试).
+    """
+    all_aliases = db.list_aliases()
+    selected = [a for a in alias if a]
+    report = (
+        experiment_report.build_report(selected, mode, DATA_ROOT)
+        if selected else None
+    )
+    return templates.TemplateResponse(request, "experiments.html", {
+        "all_aliases": all_aliases,
+        "selected": selected,
+        "report": report,
+        "mode": "all" if mode == "all" else "best",
+    })
 
 
 @app.get("/api/jobs/{job_id}")
