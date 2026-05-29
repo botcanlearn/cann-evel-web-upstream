@@ -34,7 +34,7 @@
         <td style="text-align:right;font-family:var(--font-mono);">{% if r.case_total %}{{ r.case_pass }}/{{ r.case_total }}{% else %}<span class="hint">—</span>{% endif %}</td>
         <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if r.score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(r.score) if r.score is not none else "—" }}</td>
         <td style="text-align:right;font-family:var(--font-mono);">{% if r.version is not none %}v{{ r.version }}{% else %}<span class="hint">—</span>{% endif %}</td>
-        <td><a href="/report/{{ r.job_id }}" title="{{ r.created_at }}"><code style="font-size:.85em;">{{ r.job_id }}</code></a></td>
+        <td><a href="/report/{{ r.job_id }}" title="{{ r.created_at }}">报告</a> · <a href="/download/{{ r.job_id }}/uploads/{{ r.op_name }}.txt" title="下载该版 kernel 源码">kernel</a></td>
     </tr>
     {% endfor %}
 {% endmacro %}
@@ -197,7 +197,7 @@
                     <th>算子</th><th>level</th><th>verdict</th>
                     <th style="text-align:center;">编译</th><th style="text-align:center;">精度全对</th>
                     <th style="text-align:right;">case</th><th style="text-align:right;">得分</th>
-                    <th style="text-align:right;">版本</th><th>job</th>
+                    <th style="text-align:right;">版本</th><th>报告 / kernel</th>
                 </tr></thead>
                 <tbody>
                 {{ op_detail_rows(e.records) }}
