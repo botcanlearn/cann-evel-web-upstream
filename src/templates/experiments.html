@@ -18,6 +18,27 @@
     {{ stacked(s.passed, "%.0f%%"|format(s.passed_pct)) }}
 {% endmacro %}
 
+{# bool → ✓/✗/— (None = 没跑到) #}
+{% macro yn(v) %}{% if v is none %}<span class="hint">—</span>{% elif v %}<span style="color:var(--ok);font-weight:700;">✓</span>{% else %}<span style="color:var(--fail);font-weight:700;">✗</span>{% endif %}{% endmacro %}
+
+{# 逐任务明细行: 1 行 = 1 个算子 (统计涉及的真实任务), 带 job 链接 #}
+{% macro op_detail_rows(records) %}
+    {% for r in records %}
+    {% set vc = "ok" if r.verdict == "passed" else ("fail" if "fail" in (r.verdict or "") else "warn") %}
+    <tr>
+        <td><code>{{ r.op_name }}</code></td>
+        <td><span class="badge backend-mkb">{{ r.level }}</span></td>
+        <td><span class="badge {{ vc }}">{{ r.verdict or "—" }}</span></td>
+        <td style="text-align:center;">{{ yn(r.compiled) }}</td>
+        <td style="text-align:center;">{{ yn(r.correctness) }}</td>
+        <td style="text-align:right;font-family:var(--font-mono);">{% if r.case_total %}{{ r.case_pass }}/{{ r.case_total }}{% else %}<span class="hint">—</span>{% endif %}</td>
+        <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if r.score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(r.score) if r.score is not none else "—" }}</td>
+        <td style="text-align:right;font-family:var(--font-mono);">{% if r.version is not none %}v{{ r.version }}{% else %}<span class="hint">—</span>{% endif %}</td>
+        <td><a href="/report/{{ r.job_id }}" title="{{ r.created_at }}"><code style="font-size:.85em;">{{ r.job_id }}</code></a></td>
+    </tr>
+    {% endfor %}
+{% endmacro %}
+
 {% macro stats_table_head() %}
     <thead><tr>
         <th>实验 / 分级</th>
@@ -132,8 +153,8 @@
         </p>
     </section>
 
-    {# ---------------- 分级统计 (合并) ---------------- #}
-    {% if report.combined.levels %}
+    {# ---------------- 分级统计 (合并) — 仅多实验时显示 (单实验时与下方明细重复) ---------------- #}
+    {% if report.experiments|length > 1 and report.combined.levels %}
     <section>
         <h3>分级统计 <small class="hint">/ 合并所有选中实验</small></h3>
         <table class="jobs">
@@ -150,11 +171,13 @@
     </section>
     {% endif %}
 
-    {# ---------------- 每个实验的分级钻取 ---------------- #}
+    {# ---------------- 每个实验: 分级聚合 + 逐任务明细钻取 ---------------- #}
     {% for e in report.experiments %}
         {% if e.levels %}
         <details class="card" style="margin-top:var(--r3);">
-            <summary style="cursor:pointer;font-weight:600;color:var(--ink);">{{ e.alias }} · 分级明细 <small class="hint">({{ e.overall.total }} 任务)</small></summary>
+            <summary style="cursor:pointer;font-weight:600;color:var(--ink);">{{ e.alias }} · 分级明细 <small class="hint">({{ e.overall.total }} 任务, 点开看每个任务详情)</small></summary>
+
+            {# 分级聚合 #}
             <table class="jobs" style="margin-top:var(--r3);">
                 {{ stats_table_head() }}
                 <tbody>
@@ -164,6 +187,20 @@
                         {{ metric_cells(lv) }}
                     </tr>
                 {% endfor %}
+                </tbody>
+            </table>
+
+            {# 逐任务明细: 统计涉及的每个算子 #}
+            <h4 style="margin:var(--r4) 0 var(--r2);color:var(--ink-2);">逐任务明细 <small class="hint">/ {{ e.records|length }} 个任务</small></h4>
+            <table class="jobs">
+                <thead><tr>
+                    <th>算子</th><th>level</th><th>verdict</th>
+                    <th style="text-align:center;">编译</th><th style="text-align:center;">精度全对</th>
+                    <th style="text-align:right;">case</th><th style="text-align:right;">得分</th>
+                    <th style="text-align:right;">版本</th><th>job</th>
+                </tr></thead>
+                <tbody>
+                {{ op_detail_rows(e.records) }}
                 </tbody>
             </table>
         </details>

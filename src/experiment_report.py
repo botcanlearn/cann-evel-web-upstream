@@ -197,7 +197,15 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
         if dedup:
             recs = dedup(recs)
         all_records.extend(recs)
-        experiments.append({"alias": alias, **_stats_with_levels(recs)})
+        # 逐任务明细 (按 level 档 → 算子名 排序), 供前端 <details> 钻取每个统计涉及的任务
+        recs_sorted = sorted(
+            recs,
+            key=lambda r: (_LEVEL_ORDER.index(r.get("level") or _NO_LEVEL)
+                           if (r.get("level") or _NO_LEVEL) in _LEVEL_ORDER else 99,
+                           r.get("op_name") or ""),
+        )
+        experiments.append({"alias": alias, "records": recs_sorted,
+                            **_stats_with_levels(recs)})
 
     # combined: best/latest 跨实验同名算子再去重一次 (全局最优/最新), all 直接合并
     combined_records = dedup(all_records) if dedup else all_records
