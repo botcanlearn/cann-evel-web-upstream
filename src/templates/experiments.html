@@ -14,7 +14,10 @@
     {{ stacked(s.compiled, "%.0f%%"|format(s.compiled_pct)) }}
     {{ stacked(s.fully_correct, "%.0f%%"|format(s.fully_correct_pct)) }}
     {{ stacked("%.1f%%"|format(s.case_pass_pct), "%d/%d"|format(s.case_pass, s.case_total)) }}
-    <td style="text-align:right;vertical-align:middle;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if s.avg_score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(s.avg_score) if s.avg_score is not none else "—" }}</td>
+    <td style="text-align:right;vertical-align:middle;white-space:nowrap;" title="平均分仅对有分算子求均值; 小字 = 有分算子数 / 总任务数 (没分数的不计入)">
+        <div style="font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if s.avg_score is not none else 'var(--ink-3)' }};line-height:1.2;">{{ "%.2f"|format(s.avg_score) if s.avg_score is not none else "—" }}</div>
+        <div class="hint" style="font-size:.78em;line-height:1.2;">{{ s.score_n }}/{{ s.total }}</div>
+    </td>
     {{ stacked(s.passed, "%.0f%%"|format(s.passed_pct)) }}
 {% endmacro %}
 
@@ -123,6 +126,7 @@
         <div class="card" style="margin:0;padding:var(--r4);">
             <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">平均得分</div>
             <div style="font-family:var(--font-mono);font-size:2.2rem;font-weight:700;color:var(--accent);line-height:1.1;margin-top:.2em;">{{ "%.2f"|format(c.avg_score) if c.avg_score is not none else "—" }}</div>
+            <div class="hint" style="font-size:.82em;margin-top:.3em;">基于 {{ c.score_n }}/{{ c.total }} 个有分算子</div>
         </div>
     </div>
 
@@ -150,6 +154,7 @@
             {% if mode == "all" %}口径: 统计所有提交 (含 v0/v1/v2 重试), 总任务数 = 提交总数。
             {% elif mode == "latest" %}口径: 每个算子取最新版本 (created_at 最新, 并列取 version 最大), 总任务数 = 去重算子数。"合计" 行跨实验同名算子再去重一次。
             {% else %}口径: 每个算子取最优版本 (score 最高, 并列取最新), 总任务数 = 去重算子数。"合计" 行跨实验同名算子再去重一次。{% endif %}
+            <br>平均得分仅对<strong>有分算子</strong>求均值 (eval_aborted / compile_fail 没出报告的、MKB 无 score 的都不计入); 平均分下方小字 = 有分算子数 / 总任务数。
         </p>
     </section>
 
