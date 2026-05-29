@@ -143,7 +143,26 @@ async def upload(
             f"必须分两次提. 检测到: {formats}",
         )
 
-    # create job + persist .txt files
+    # 落盘 + 入队。
+    # 多文件 且 本服务开了卡池 → 拆成「一文件一 job」, device_id 在卡池上轮询分配,
+    # worker 池就能把它们铺到多张卡上并行 (一个 job 内部是串行的, 拆开才并行)。
+    # 单文件 / 无卡池 (单 worker 模式) → 沿用单 job 老行为, 绑定表单选的 device_id。
+    pool = worker.DEVICE_POOL
+    if len(saved) > 1 and pool:
+        job_ids: list[str] = []
+        for i, (op_name, content) in enumerate(saved):
+            dev = pool[i % len(pool)]
+            jid = db.new_job(ops_count=1, device_id=dev, alias=alias)
+            uploads = DATA_ROOT / "jobs" / jid / "uploads"
+            uploads.mkdir(parents=True, exist_ok=True)
+            (uploads / f"{op_name}.txt").write_bytes(content)
+            job_ids.append(jid)
+            log.info(f"[{jid}] queued{(' (' + alias + ')') if alias else ''} — op {op_name} on NPU {dev}")
+        log.info(f"多文件上传: {len(saved)} 个 txt 拆成 {len(job_ids)} 个 job, "
+                 f"轮询铺到卡池 {pool} 并行")
+        # N 个 job 无法跳到单个 job 页, 跳到列表 (会按 op 炸成 N 行)
+        return RedirectResponse(url="/jobs", status_code=303)
+
     job_id = db.new_job(ops_count=len(saved), device_id=device_id, alias=alias)
     job_dir = DATA_ROOT / "jobs" / job_id
     uploads = job_dir / "uploads"

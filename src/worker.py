@@ -1,7 +1,15 @@
 """Background worker: pop queued jobs from sqlite, run eval, persist report.
 
-Single-threaded — by design, since the underlying NPU + cann-bench workspace
-is shared and not re-entrant.
+并发模型 (CANN_EVAL_DEVICE_POOL 控制):
+  - 多 worker 模式 (CANN_EVAL_DEVICE_POOL 非空, 如 human="0,..,7" / agent="8,..,15"):
+    起 N 路 worker 线程 (N = CANN_EVAL_WORKERS, 0/未设 => 卡池大小, 上限 16)。
+    每个 job 跑在它**提交的 device_id** 上 (由 cpk-gen 显式指定卡); device_id 不在本
+    服务卡池(白名单)内则夹回池内, 防越界占别的服务的卡。每张物理卡一把锁
+    (_CARD_LOCKS), 保证同一张卡同时最多一个 eval —— 防两个 profiling 互相污染性能。
+    每个 job 的工作区/安装目录/报告目录 per-job 隔离 (eval_runner.prepare_job_workspace_cb
+    + cann-bench CANN_BENCH_INSTALL_PREFIX), 故同容器多路并发互不踩。
+  - 单 worker 模式 (卡池为空, 向后兼容): 一个 worker 串行处理, device 取 job 自带。
+  pop_queued() 用 BEGIN IMMEDIATE 原子领取, 多线程不会抢到同一个 job。
 
 L2 归因分析: 评测完后可选触发 analyse_op_error.py (AI) + 写 analysis_records
 表给 /analysis 页统计. 由 env 开关:
@@ -16,6 +24,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -28,6 +37,18 @@ from . import report_render
 DATA_ROOT = Path(os.environ.get("CANN_EVAL_DATA", "/app/data"))
 POLL_INTERVAL_SEC = float(os.environ.get("CANN_EVAL_POLL_SEC", "2"))
 JOB_TIMEOUT_SEC = int(os.environ.get("CANN_EVAL_TIMEOUT_SEC", "1800"))
+
+# 本服务允许的卡 (白名单 + 越界夹回的目标): 非空 => 多 worker 模式。空 => 单 worker 兼容。
+DEVICE_POOL = [int(x) for x in os.environ.get("CANN_EVAL_DEVICE_POOL", "").replace(" ", "").split(",") if x.strip()]
+# worker 数: 0/未设 => 等于卡池大小; 硬上限 16。
+N_WORKERS_REQ = int(os.environ.get("CANN_EVAL_WORKERS", "0"))
+WORKERS_HARD_CAP = 16
+
+# 每张物理卡一把锁: 同卡同时最多一个 eval (防两个 profiling 互相污染性能)。
+_CARD_LOCKS = {card: threading.Lock() for card in DEVICE_POOL}
+# device_id 越界时轮转夹回池内用的计数器
+_clamp_lock = threading.Lock()
+_clamp_idx = 0
 
 # L2 归因分析配置
 ANALYSIS_ENABLED = os.environ.get("CANN_EVAL_ANALYSIS_ENABLED", "true").lower() in ("true", "1", "yes")
@@ -170,10 +191,10 @@ def _save_analysis_to_db(job_id: str, result: dict, ai_reports_exist: bool) -> N
             log.error(f"[{job_id}] save_analysis_record({op_name}) failed: {e}")
 
 
-def _process_job(job: dict) -> None:
+def _process_job(job: dict, device_id: int) -> None:
     job_id = job["id"]
     job_dir = DATA_ROOT / "jobs" / job_id
-    log.info(f"[{job_id}] starting eval")
+    log.info(f"[{job_id}] starting eval on NPU card {device_id}")
 
     uploads_dir = job_dir / "uploads"
     if not uploads_dir.is_dir() or not list(uploads_dir.glob("*.txt")):
@@ -185,7 +206,7 @@ def _process_job(job: dict) -> None:
     try:
         result = eval_runner.evaluate_submission(
             job_id=job_id,
-            device_id=int(job.get("device_id") or 0),
+            device_id=device_id,  # 由 worker 分配 (卡池模式=该 worker 独占的卡; 单 worker=job 自带)
             case_id=None,  # cann-bench: 跑所有 case; MKB 路径不看这字段
             timeout=JOB_TIMEOUT_SEC,
         )
@@ -217,25 +238,81 @@ def _process_job(job: dict) -> None:
         db.update_status(job_id, "failed", f"worker exception: {type(e).__name__}")
 
 
-def run_forever() -> None:
-    """Main loop. Poll sqlite for queued jobs, process them."""
-    logging.basicConfig(
-        level=os.environ.get("CANN_EVAL_LOG_LEVEL", "INFO"),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-    log.info("worker started; poll %.1fs, job timeout %ds, L2 analysis enabled=%s use_ai=%s",
-             POLL_INTERVAL_SEC, JOB_TIMEOUT_SEC, ANALYSIS_ENABLED, ANALYSIS_USE_AI)
+def _resolve_device(job: dict) -> int:
+    """决定 job 跑哪张卡: 优先用提交的 device_id (cpk-gen 显式指定); 若不在本服务
+    白名单 DEVICE_POOL 内, 轮转夹回池内, 防越界占别的服务的卡。卡池为空则原样返回。"""
+    dev = int(job.get("device_id") or 0)
+    if not DEVICE_POOL or dev in DEVICE_POOL:
+        return dev
+    global _clamp_idx
+    with _clamp_lock:
+        chosen = DEVICE_POOL[_clamp_idx % len(DEVICE_POOL)]
+        _clamp_idx += 1
+    log.warning("job %s device_id=%d 不在本服务卡池 %s, 夹到 card %d",
+                job.get("id"), dev, DEVICE_POOL, chosen)
+    return chosen
+
+
+def _worker_loop(worker_idx: int) -> None:
+    """单个 worker: 循环领 job → 解析卡 → 持该卡锁跑 eval。
+
+    卡锁保证同一张物理卡同时最多一个 eval (防两个 profiling 互相污染性能);
+    正常 cpk-gen 一卡一在途时不会真等锁, 它只是安全网。
+    """
+    tag = f"worker[{worker_idx}]"
+    log.info("%s started", tag)
     while True:
         try:
             job = db.pop_queued()
         except Exception as e:
-            log.error("pop_queued error: %s", e)
+            log.error("%s pop_queued error: %s", tag, e)
             time.sleep(POLL_INTERVAL_SEC)
             continue
         if job is None:
             time.sleep(POLL_INTERVAL_SEC)
             continue
-        _process_job(job)
+        dev = _resolve_device(job)
+        lock = _CARD_LOCKS.get(dev)
+        try:
+            if lock is not None:
+                with lock:
+                    _process_job(job, device_id=dev)
+            else:
+                _process_job(job, device_id=dev)
+        except Exception:
+            # _process_job 内部已兜底写 failed; 这里只防线程意外退出
+            log.error("%s _process_job crashed:\n%s", tag, traceback.format_exc())
+
+
+def run_forever() -> None:
+    """启动 worker 池 (多 worker 模式) 或单 worker (兼容模式)。"""
+    logging.basicConfig(
+        level=os.environ.get("CANN_EVAL_LOG_LEVEL", "INFO"),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    if not DEVICE_POOL:
+        # 兼容模式: 单 worker, device 取 job 自带
+        log.info("single worker (no device pool); poll %.1fs, job timeout %ds, L2 analysis=%s use_ai=%s",
+                 POLL_INTERVAL_SEC, JOB_TIMEOUT_SEC, ANALYSIS_ENABLED, ANALYSIS_USE_AI)
+        _worker_loop(0)
+        return
+
+    # 多 worker 模式: N = 请求数 (0 => 卡池大小), 硬上限 16
+    n = N_WORKERS_REQ if N_WORKERS_REQ > 0 else len(DEVICE_POOL)
+    if n > WORKERS_HARD_CAP:
+        log.warning("CANN_EVAL_WORKERS=%d > 硬上限 %d, 收敛到 %d", N_WORKERS_REQ, WORKERS_HARD_CAP, WORKERS_HARD_CAP)
+        n = WORKERS_HARD_CAP
+    log.info("worker pool: %d 路并发, 允许卡池=%s; poll %.1fs, job timeout %ds, L2 analysis=%s use_ai=%s",
+             n, DEVICE_POOL, POLL_INTERVAL_SEC, JOB_TIMEOUT_SEC, ANALYSIS_ENABLED, ANALYSIS_USE_AI)
+    threads = []
+    for i in range(n):
+        t = threading.Thread(target=_worker_loop, args=(i,),
+                             daemon=True, name=f"eval-worker-{i}")
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
 
 
 if __name__ == "__main__":

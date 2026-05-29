@@ -28,6 +28,10 @@ def _conn() -> sqlite3.Connection:
     if not hasattr(_LOCAL, "conn"):
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         c = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
+        # 多 worker 并发 + API 轮询读: WAL 让读不阻塞写、写不阻塞读; busy_timeout 兜底锁等待
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA busy_timeout=10000")
         c.execute("""
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,

@@ -60,14 +60,17 @@ MKB_RUN = "run0"
 
 # ---------------- shared helpers ---------------- #
 
-def collect_artifacts_cb(job_archive_dir: Path) -> None:
-    """Copy cann-bench reports + compile logs + quarantine source into job archive."""
+def collect_artifacts_cb(job_archive_dir: Path, workspace: Path, reports_dir: Path) -> None:
+    """Copy cann-bench reports + compile logs + quarantine source into job archive.
+
+    per-job 隔离: reports / 编译日志 / 源码都在该 job 的 workspace 下, 不读共享 clone.
+    """
     job_archive_dir.mkdir(parents=True, exist_ok=True)
     src_to_dst = [
-        (CANN_BENCH_REPO / "reports", job_archive_dir / "reports"),
-        (EXAMPLE_DIR / "_compile_logs", job_archive_dir / "_compile_logs"),
-        (EXAMPLE_DIR / "_quarantine", job_archive_dir / "_quarantine"),
-        (EXAMPLE_DIR / "csrc" / "ops", job_archive_dir / "csrc_ops"),
+        (reports_dir, job_archive_dir / "reports"),
+        (workspace / "_compile_logs", job_archive_dir / "_compile_logs"),
+        (workspace / "_quarantine", job_archive_dir / "_quarantine"),
+        (workspace / "csrc" / "ops", job_archive_dir / "csrc_ops"),
     ]
     for src, dst in src_to_dst:
         if not src.exists():
@@ -135,23 +138,34 @@ def pack_artifacts(job_dir: Path) -> Optional[Path]:
 # 只暴露 _C.so 实际编译进来的 op). web 这一侧不再碰 __init__.py, 协议层保持 4 段 C++.
 
 
-def reset_workspace_cb() -> None:
-    """Restore cann-bench example workspace to baseline."""
-    csrc = EXAMPLE_DIR / "csrc" / "ops"
+def prepare_job_workspace_cb(job_dir: Path) -> Path:
+    """把 cann-bench example 模板复制成该 job 专属工作区, 返回 source-dir.
+
+    每个 job 独立: 源码 / 编译产物 / dist / _compile_logs 全在 job_dir/cann_src 下,
+    评测期间完全不写共享 clone (clone 只读). 这是同容器内多路并发评测互不踩的前提
+    (配合 cann-bench 的 CANN_BENCH_INSTALL_PREFIX per-job 安装 + per-job --reports-dir).
+    example 目录自包含 (build.sh 全程 SCRIPT_DIR 相对自身, cmake/csrc/scripts 都在
+    目录内), 整目录复制即可独立编译.
+    """
+    workspace = job_dir / "cann_src"
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    ignore = shutil.ignore_patterns(
+        "build", "dist", "_quarantine", "_compile_logs", "*.egg-info",
+        "*prof_data*", "*.cpp.o", "CMakeFiles", "__pycache__",
+    )
+    shutil.copytree(EXAMPLE_DIR, workspace, ignore=ignore)
+    # 只保留 baseline 算子 (add/sqrt), 清掉模板里可能残留的其它算子
+    csrc = workspace / "csrc" / "ops"
     if csrc.is_dir():
         for child in csrc.iterdir():
             if child.is_dir() and child.name not in BASELINE_OPS:
                 shutil.rmtree(child)
-    for d in ("build", "dist", "_quarantine", "_compile_logs"):
-        p = EXAMPLE_DIR / d
-        if p.exists():
-            shutil.rmtree(p)
-    for p in EXAMPLE_DIR.glob("*.egg-info"):
-        shutil.rmtree(p)
+    return workspace
 
 
-def assemble_cb(op_name: str, parts: Dict[str, str]) -> Path:
-    base = EXAMPLE_DIR / "csrc" / "ops" / op_name
+def assemble_cb(workspace: Path, op_name: str, parts: Dict[str, str]) -> Path:
+    base = workspace / "csrc" / "ops" / op_name
     (base / "op_kernel").mkdir(parents=True, exist_ok=True)
     (base / "op_plugin").mkdir(parents=True, exist_ok=True)
     (base / "op_kernel" / f"{op_name}_kernel.cpp").write_text(parts["kernel_src"])
@@ -171,18 +185,23 @@ def _decode_proc_output(data) -> str:
     return data
 
 
-def run_eval_cb(device_id: int, case_id: Optional[int] = None, timeout: int = 1800) -> Dict:
+def run_eval_cb(workspace: Path, reports_dir: Path, install_prefix: Path,
+                device_id: int, case_id: Optional[int] = None, timeout: int = 1800) -> Dict:
     # 性能采集默认开 (speedup / 综合得分里性能那 50 分都靠它; baseline 见
     # cann-bench data/stanford_baseline.json)。想关 (例如给 agent 多轮 try 提速)
     # 设 CANN_EVAL_NO_PERF=true。
     no_perf = os.environ.get("CANN_EVAL_NO_PERF", "false").lower() in ("1", "true", "yes")
     perf_flag = "--no-perf " if no_perf else ""
+    # per-job 隔离: source-dir / reports-dir / 安装目录(CANN_BENCH_INSTALL_PREFIX)全在
+    # job_dir 下。不再做全局 pip uninstall cann_bench —— prefix 模式下全局没这个包,
+    # 且并发下全局 uninstall 会互踩 (run_evaluation.sh 的 uninstall_packages 也会跳过)。
     cmd_str = (
         f"source {CANN_SET_ENV} && "
+        f"export CANN_BENCH_INSTALL_PREFIX={install_prefix} && "
         f"cd {CANN_BENCH_REPO} && "
-        f"pip uninstall -y cann_bench cann_bench_golden 2>&1 | tail -1; "
         f"bash scripts/run_evaluation.sh "
-        f"--source-dir examples/direct_launch_example "
+        f"--source-dir {workspace} "
+        f"--reports-dir {reports_dir} "
         f"{perf_flag}--device-id {device_id}"
     )
     if case_id is not None:
@@ -677,21 +696,25 @@ def _eval_cann_bench(
     db.update_progress(job_id, anti_hack_pass=parse_pass,
                        anti_hack_fail=len(parsed) - parse_pass)
 
-    reset_workspace_cb()
+    # per-job 工作区: 源码/编译/安装/报告全在 job_dir 下, 同容器多路并发互不踩
+    workspace = prepare_job_workspace_cb(job_dir)
+    reports_dir = job_dir / "cann_reports"
+    install_prefix = job_dir / "pyenv"
     laid_ops: List[str] = []
     for op_name, parts, _fmt, _vlist, parse_err in parsed:
         if parse_err:
             continue
-        assemble_cb(op_name, parts)
+        assemble_cb(workspace, op_name, parts)
         laid_ops.append(op_name)
 
     db.update_progress(job_id, phase="compiling", compile_total=len(laid_ops), compile_done=0)
     eval_result: dict
     if laid_ops:
-        eval_result = run_eval_cb(device_id=device_id, case_id=case_id, timeout=timeout)
+        eval_result = run_eval_cb(workspace, reports_dir, install_prefix,
+                                  device_id=device_id, case_id=case_id, timeout=timeout)
         # cann-bench monolithic build: 没有中间进度, 直接全标完成
         db.update_progress(job_id, compile_done=len(laid_ops))
-        collect_artifacts_cb(archive)
+        collect_artifacts_cb(archive, workspace, reports_dir)
     else:
         eval_result = {"exit_code": None, "stdout": "", "stderr": "no parseable .txt", "timed_out": False}
     db.update_progress(job_id, phase="collecting")
@@ -846,7 +869,10 @@ def _eval_cann_bench(
             o["error_context"] = ctx
 
     passed = sum(1 for o in per_op if o["verdict"] == "passed")
-    reset_workspace_cb()
+    # per-job 工作区清理: artifacts 已收进 archive, 删掉重的瞬时目录省磁盘
+    # (cann_src 编译产物 + pyenv 装的 cann_bench + cann_reports)。删失败不影响结果。
+    for p in (workspace, install_prefix, reports_dir):
+        shutil.rmtree(p, ignore_errors=True)
     return {
         "ops": per_op, "summary": f"{passed}/{len(per_op)} ops passed",
         "backend": "cann_bench", "eval": eval_result,
