@@ -53,8 +53,12 @@
                 <div style="display:inline-flex;gap:var(--r3);align-items:center;">
                     <span class="hint" style="font-family:var(--font-mono);text-transform:uppercase;font-size:.75rem;letter-spacing:.1em;">口径</span>
                     <label style="display:inline-flex;align-items:center;gap:.4em;cursor:pointer;">
-                        <input type="radio" name="mode" value="best" {{ "checked" if mode != "all" else "" }}>
+                        <input type="radio" name="mode" value="best" {{ "checked" if mode == "best" else "" }}>
                         <span>每算子取最优版本</span>
+                    </label>
+                    <label style="display:inline-flex;align-items:center;gap:.4em;cursor:pointer;">
+                        <input type="radio" name="mode" value="latest" {{ "checked" if mode == "latest" else "" }}>
+                        <span>每算子取最新版本</span>
                     </label>
                     <label style="display:inline-flex;align-items:center;gap:.4em;cursor:pointer;">
                         <input type="radio" name="mode" value="all" {{ "checked" if mode == "all" else "" }}>
@@ -74,7 +78,7 @@
     {# ---------------- 总览 HERO ---------------- #}
     <div style="display:flex;align-items:baseline;gap:var(--r3);margin:var(--r4) 0 var(--r2);">
         <h3 style="margin:0;">总览</h3>
-        <span class="badge {{ 'warn' if mode == 'all' else 'ok' }}">{{ "所有提交" if mode == "all" else "每算子最优" }}</span>
+        <span class="badge {{ 'warn' if mode == 'all' else 'ok' }}">{{ {"all": "所有提交", "latest": "每算子最新", "best": "每算子最优"}[mode] }}</span>
         <span class="hint">{{ report.aliases|length }} 个实验合并 · {{ report.aliases|join(", ") }}</span>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--r3);margin-bottom:var(--r4);">
@@ -123,6 +127,7 @@
         </table>
         <p class="hint" style="margin-top:var(--r2);">
             {% if mode == "all" %}口径: 统计所有提交 (含 v0/v1/v2 重试), 总任务数 = 提交总数。
+            {% elif mode == "latest" %}口径: 每个算子取最新版本 (created_at 最新, 并列取 version 最大), 总任务数 = 去重算子数。"合计" 行跨实验同名算子再去重一次。
             {% else %}口径: 每个算子取最优版本 (score 最高, 并列取最新), 总任务数 = 去重算子数。"合计" 行跨实验同名算子再去重一次。{% endif %}
         </p>
     </section>

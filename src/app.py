@@ -234,8 +234,9 @@ def experiments_page(
 ):
     """实验报告: 选一个或多个实验名 (alias) → 跨 job 聚合统计 (全局分析).
 
-    mode=best (每算子取最优版本去重, 默认) | all (统计所有提交含重试).
+    mode=best (每算子取最优版本, 默认) | latest (每算子取最新版本) | all (所有提交).
     """
+    mode = mode if mode in ("best", "latest", "all") else "best"
     all_aliases = db.list_aliases()
     selected = [a for a in alias if a]
     report = (
@@ -246,7 +247,7 @@ def experiments_page(
         "all_aliases": all_aliases,
         "selected": selected,
         "report": report,
-        "mode": "all" if mode == "all" else "best",
+        "mode": mode,
     })
 
 

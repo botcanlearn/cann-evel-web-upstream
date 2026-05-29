@@ -131,6 +131,27 @@ def _dedup_best(records: List[dict]) -> List[dict]:
     return list(best.values())
 
 
+def _dedup_latest(records: List[dict]) -> List[dict]:
+    """每个算子只留最新: created_at 最新, 并列取 version 最大 (version 缺失视作 -1)。"""
+    latest: Dict[str, dict] = {}
+    for r in records:
+        key = r["op_name"]
+        cur = latest.get(key)
+        rv = r["version"] if isinstance(r["version"], int) else -1
+        if cur is None:
+            latest[key] = r
+            continue
+        cv = cur["version"] if isinstance(cur["version"], int) else -1
+        if (r["created_at"], rv) > (cur["created_at"], cv):
+            latest[key] = r
+    return list(latest.values())
+
+
+# 口径 → 去重函数 (all 不去重)
+_DEDUP = {"best": _dedup_best, "latest": _dedup_latest}
+_MODES = ("best", "latest", "all")
+
+
 def _stats_with_levels(records: List[dict]) -> dict:
     """对一组记录算总体 + 分级统计。"""
     overall = _blank_stats()
@@ -152,7 +173,7 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
 
     Returns:
         {
-          "mode": "best"|"all",
+          "mode": "best"|"latest"|"all",
           "aliases": [...],                  # 选中的实验名
           "experiments": [                   # 每个实验一项
               {"alias": str, "overall": {...}, "levels": [{...}]}
@@ -160,7 +181,8 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
           "combined": {"overall": {...}, "levels": [{...}]},  # 选中实验合并总览
         }
     """
-    mode = "all" if mode == "all" else "best"
+    mode = mode if mode in _MODES else "best"
+    dedup = _DEDUP.get(mode)   # all → None (不去重)
     jobs = db.jobs_by_aliases(aliases)
 
     # 按 alias 分组
@@ -172,13 +194,13 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
     all_records: List[dict] = []
     for alias in aliases:
         recs = _collect_records(by_alias.get(alias, []), data_root)
-        if mode == "best":
-            recs = _dedup_best(recs)
+        if dedup:
+            recs = dedup(recs)
         all_records.extend(recs)
         experiments.append({"alias": alias, **_stats_with_levels(recs)})
 
-    # combined: best 模式下跨实验同名算子再去重一次 (全局最优), all 模式直接合并
-    combined_records = _dedup_best(all_records) if mode == "best" else all_records
+    # combined: best/latest 跨实验同名算子再去重一次 (全局最优/最新), all 直接合并
+    combined_records = dedup(all_records) if dedup else all_records
 
     return {
         "mode": mode,
