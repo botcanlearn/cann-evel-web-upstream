@@ -2,13 +2,20 @@
 {% block title %}实验报告 — kernel evaluation{% endblock %}
 
 {# ---- 一行统计的 <td> 单元格 (总体/分级共用) ---- #}
+{# 主值 + 小注 的单元格统一上下两行堆叠 + 右对齐, 各行主值一列、小注一列自然对齐 #}
+{% macro stacked(main, sub) %}
+    <td style="text-align:right;vertical-align:middle;white-space:nowrap;">
+        <div style="font-family:var(--font-mono);color:var(--ink);line-height:1.2;">{{ main }}</div>
+        <div class="hint" style="font-size:.78em;line-height:1.2;">{{ sub }}</div>
+    </td>
+{% endmacro %}
 {% macro metric_cells(s) %}
-    <td style="font-family:var(--font-mono);font-weight:700;color:var(--ink);text-align:right;">{{ s.total }}</td>
-    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.compiled }}</span> <small class="hint">{{ "%.0f"|format(s.compiled_pct) }}%</small></td>
-    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.fully_correct }}</span> <small class="hint">{{ "%.0f"|format(s.fully_correct_pct) }}%</small></td>
-    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ "%.1f"|format(s.case_pass_pct) }}%</span> <small class="hint">{{ s.case_pass }}/{{ s.case_total }}</small></td>
-    <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if s.avg_score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(s.avg_score) if s.avg_score is not none else "—" }}</td>
-    <td style="text-align:right;"><span style="font-family:var(--font-mono);color:var(--ink);">{{ s.passed }}</span> <small class="hint">{{ "%.0f"|format(s.passed_pct) }}%</small></td>
+    <td style="font-family:var(--font-mono);font-weight:700;color:var(--ink);text-align:right;vertical-align:middle;">{{ s.total }}</td>
+    {{ stacked(s.compiled, "%.0f%%"|format(s.compiled_pct)) }}
+    {{ stacked(s.fully_correct, "%.0f%%"|format(s.fully_correct_pct)) }}
+    {{ stacked("%.1f%%"|format(s.case_pass_pct), "%d/%d"|format(s.case_pass, s.case_total)) }}
+    <td style="text-align:right;vertical-align:middle;font-family:var(--font-mono);font-weight:700;color:{{ 'var(--accent)' if s.avg_score is not none else 'var(--ink-3)' }};">{{ "%.2f"|format(s.avg_score) if s.avg_score is not none else "—" }}</td>
+    {{ stacked(s.passed, "%.0f%%"|format(s.passed_pct)) }}
 {% endmacro %}
 
 {% macro stats_table_head() %}

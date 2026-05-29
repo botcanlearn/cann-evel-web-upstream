@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -19,6 +21,28 @@ from . import db, report_render
 # 没有 level (非 cann_bench, 或 rel_path 缺失) 的算子归到这一档
 _NO_LEVEL = "其他"
 _LEVEL_ORDER = ["level1", "level2", "level3", "level4", _NO_LEVEL]
+
+_CANN_BENCH_REPO = Path(os.environ.get("CANN_BENCH_REPO", "/cann-bench"))
+
+
+@lru_cache(maxsize=1)
+def _op_level_map() -> Dict[str, str]:
+    """扫 cann-bench tasks/levelN/<op> 建「算子名 → level」映射。
+
+    rel_path 来自 cann-bench 跑出的 per-op 报告; 当评测中断 (eval_aborted) 或编译
+    失败时没有报告 → rel_path 为空 → 拿不到 level。但算子归属哪个 level 跟它跑没跑成
+    无关, 用算子名即可查到。tasks 目录不可达时返空 dict, 自然退回「其他」。
+    """
+    m: Dict[str, str] = {}
+    tasks = _CANN_BENCH_REPO / "tasks"
+    for lvl in ("level1", "level2", "level3", "level4"):
+        d = tasks / lvl
+        if not d.is_dir():
+            continue
+        for sub in d.iterdir():
+            if sub.is_dir():
+                m.setdefault(sub.name, lvl)
+    return m
 
 
 def _blank_stats() -> dict:
@@ -72,9 +96,11 @@ def _collect_records(job_dirs_with_meta: List[tuple], data_root: Path) -> List[d
         verdicts = report_render.extract_all_op_verdicts(job_dir)
         for v in verdicts:
             op = v.get("op_name") or job.get("op_name") or ""
+            # rel_path 解析出的 level 优先; 缺失 (评测中断/编译失败) 时用算子名查表兜底
+            level = v.get("level") or _op_level_map().get(op, "") or _NO_LEVEL
             records.append({
                 "op_name": op,
-                "level": v.get("level") or _NO_LEVEL,
+                "level": level,
                 "verdict": v.get("verdict"),
                 "compiled": v.get("compiled"),
                 "correctness": v.get("correctness"),
