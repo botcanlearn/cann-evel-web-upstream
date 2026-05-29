@@ -8,6 +8,9 @@ venv/
 # Runtime data (mounted volume in production, gitignored locally for dev)
 data/
 
+# Logs (服务运行时日志, 如 cann-eval.log / cann-eval-agent.log)
+*.log
+
 # Editor
 .vscode/
 .idea/
