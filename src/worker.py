@@ -284,12 +284,54 @@ def _worker_loop(worker_idx: int) -> None:
             log.error("%s _process_job crashed:\n%s", tag, traceback.format_exc())
 
 
+def _recover_orphan_jobs() -> int:
+    """启动自检: 清理上次进程遗留的孤儿 running job。
+
+    本服务的 worker 全部跑在 web 进程内的线程里。run_forever() 起 worker 之前的
+    这一刻, 还没有任何 worker 在领/跑 job, 所以 DB 里任何 status='running' 都必然
+    是上一个进程崩溃 / 被 kill (如 inotify EMFILE、OOM) 时遗留、永远不会被回写的
+    孤儿任务 —— 前端会对它一直轮询转圈。此时直接标 failed 是安全的, 不会误杀在途
+    任务。queued 的不动 (正常会被 worker 领取)。
+
+    Returns: 清理掉的孤儿数。
+    """
+    import sqlite3
+    try:
+        conn = sqlite3.connect(db.DB_PATH, timeout=10)
+        try:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM jobs WHERE status='running'")]
+        finally:
+            conn.close()
+    except Exception as e:
+        log.error("启动自检: 读取 running job 失败: %s", e)
+        return 0
+
+    for jid in ids:
+        try:
+            db.update_progress(jid, phase="failed")
+            db.update_status(
+                jid, "failed",
+                "孤儿任务: 服务重启时检测到上次未完成的在途评测 (启动自检自动清理)")
+        except Exception as e:
+            log.error("启动自检: 回写 %s 失败: %s", jid, e)
+
+    if ids:
+        log.warning("启动自检: 清理 %d 个孤儿 running job: %s", len(ids), ", ".join(ids))
+    else:
+        log.info("启动自检: 无遗留孤儿 running job")
+    return len(ids)
+
+
 def run_forever() -> None:
     """启动 worker 池 (多 worker 模式) 或单 worker (兼容模式)。"""
     logging.basicConfig(
         level=os.environ.get("CANN_EVAL_LOG_LEVEL", "INFO"),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+    # 启动自检: 清理上次进程崩溃遗留的孤儿 running job (此刻还没 worker 在跑, 安全)
+    _recover_orphan_jobs()
 
     if not DEVICE_POOL:
         # 兼容模式: 单 worker, device 取 job 自带
