@@ -361,7 +361,7 @@ def _read_compile_logs(archive: Path) -> str:
 
 
 def _format_failed_cases(raw: Dict, fallback_text: str = "",
-                         max_cases: int = 15, max_total_chars: int = 6000) -> str:
+                         max_cases: int = 20, max_total_chars: int = 6000) -> str:
     """列出该 op 所有 status==failed 的 case (case_id + error_msg 压成一行)。
 
     给 accuracy/runtime 失败用: 精度报错是结构化的 case 信息 (含 dtype +

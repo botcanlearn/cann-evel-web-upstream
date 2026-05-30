@@ -137,7 +137,7 @@
                     {% endfor %}
                     </tbody>
                 </table>
-                <p class="hint" style="margin:.3em 0 0;font-size:.78em;">精度: 通过=达标; 失败显示 MARE/MERE 超阈 或 输出结构错误原因。性能: 仅通过 case 有意义 = speedup× (· 实测µs · SOL-Score), 未采集 = profiler 没出数。失败的 case 不看时间。</p>
+                <p class="hint" style="margin:.3em 0 0;font-size:.78em;">精度: 通过=达标; 失败显示 MARE/MERE 超阈 或 输出结构错误原因。性能: 仅通过 case 有意义 = speedup× (· 实测µs · SOL-Score), 未采集 = profiler 没出数。失败的 case 不看时间。SOL-Score (Speed-Of-Light 光速分): 衡量离理论硬件下界多近 — 0.5≈基线速度, 1.0≈打到硬件下界, &gt;1 突破下界, 越大越好。</p>
             </details>
             {% endif %}
 
