@@ -7,6 +7,8 @@
   .metric .m-label { font-size:.7em; letter-spacing:.08em; text-transform:uppercase; color:var(--ink-3); }
   .metric .m-val { font-family:var(--font-mono); font-size:1.15em; color:var(--ink); }
   .metric .m-note { font-size:.68em; color:var(--ink-faint); }
+  .akb-fail { margin:8px 0 2px; }
+  .akb-fail-info { margin:6px 0 0; padding:8px 10px; background:rgba(220,80,80,.06); border-left:3px solid var(--fail,#d65); border-radius:4px; font-family:var(--font-mono); font-size:.82em; white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; color:var(--ink); }
   table.case-table { width:100%; border-collapse:collapse; font-family:var(--font-mono); font-size:.82em; margin-top:.4em; }
   table.case-table th, table.case-table td { text-align:left; padding:.18em .5em; border-bottom:1px solid var(--accent-soft); white-space:nowrap; }
   table.case-table th { color:var(--ink-3); font-weight:600; font-size:.92em; }
@@ -160,15 +162,37 @@
                     {% elif perf is number %}{{ "%.3f"|format(perf) }}<small class="hint"> ms</small>
                     {% else %}<span class="hint">—</span>{% endif %}
                     </span>
-                    {% if perf is mapping and perf.count is number %}<span class="m-note">{{ perf.count }} 次采集</span>{% endif %}
+                    {% if perf is mapping %}
+                    <span class="m-note">
+                    {% if perf.min is number and perf.max is number %}min {{ "%.3f"|format(perf.min) }} / max {{ "%.3f"|format(perf.max) }} ms{% endif %}
+                    {% if perf.count is number %} · {{ perf.count }} 次采集{% endif %}
+                    </span>
+                    {% endif %}
                 </div>
                 {% if op.case_total %}
                 <div class="metric">
                     <span class="m-label">精度用例</span>
                     <span class="m-val">{{ op.case_pass }}/{{ op.case_total }}</span>
+                    <span class="m-note">AKB 单算子=1 用例 (内部 5 次正确性 + 100 次性能 trial 已聚合)</span>
                 </div>
                 {% endif %}
             </div>
+
+            {% if not op.raw.correctness %}
+            {% set fstage = op.raw.failure_stage %}
+            {% set finfo = op.raw.correctness_info or op.raw.compile_info %}
+            {% if fstage or finfo %}
+            {% set stage_label = {
+                "compile_error": "编译失败", "runtime_error": "运行崩溃",
+                "precision_error": "精度不达标", "timeout": "超时",
+                "segfault": "段错误", "runner_crash": "评测器崩溃",
+                "fatal_config": "配置致命错误"}.get(fstage, fstage) %}
+            <div class="akb-fail">
+                {% if stage_label %}<span class="m-label">失败阶段</span> <span class="badge fail">{{ stage_label }}</span>{% endif %}
+                {% if finfo %}<pre class="akb-fail-info">{{ finfo }}</pre>{% endif %}
+            </div>
+            {% endif %}
+            {% endif %}
 
             {% elif op.case_total %}
             <h4>Case 通过率</h4>
