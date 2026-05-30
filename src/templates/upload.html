@@ -17,9 +17,16 @@
         </div>
         <div class="form-row">
             <label>NPU 板号</label>
-            <input type="number" name="device_id" min="0" max="15"
-                   value="{{ default_device_id }}" required style="width:5em">
-            <small class="hint">0–15, 默认 {{ default_device_id }}</small>
+            <input type="number" name="device_id" id="device_id" min="0" max="15"
+                   value="{{ default_device_id }}" required style="width:5em"
+                   data-pool="{{ device_pool|join(',') if device_pool else '' }}">
+            <small class="hint" id="device-hint">
+            {% if device_pool %}
+                本服务卡池 [{{ device_pool|join(',') }}], 单文件用此卡, 多文件提交时此选项忽略 (后端自动轮询分配到各卡并行)
+            {% else %}
+                0–15, 默认 {{ default_device_id }} (本服务未开卡池, 所有 op 串行在选定卡上跑)
+            {% endif %}
+            </small>
         </div>
         <div class="form-row">
             <label>任务别名</label>
@@ -34,7 +41,11 @@
     </form>
 
     <p class="hint" style="margin-top:var(--r4);padding:var(--r3) var(--r4);background:var(--paper-deep);border-left:3px solid var(--accent);border-radius:2px;">
-        ✓ 一次可选多个 .txt 同时上传（后台串行编译评测, 出一份聚合报告）。
+        {% if device_pool %}
+        ✓ 一次可选多个 .txt 同时上传: 多文件会被<strong>拆成 N 个独立 job, 自动铺到卡池 [{{ device_pool|join(',') }}] 上并行</strong>, 在 /jobs 列表里能看到 N 行。
+        {% else %}
+        ✓ 一次可选多个 .txt 同时上传 (后台串行编译评测, 出一份聚合报告)。
+        {% endif %}
         但<strong>同一次提交不能混格式</strong> (要么全 MKB 要么全 CANN-Bench).
     </p>
 
@@ -108,4 +119,29 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
 </ol>
     </details>
 </section>
+
+<script>
+// 多文件提交时, 后端会忽略表单的 device_id 自动铺到卡池 (见 /upload 路由)。
+// 把 NPU 板号输入框置灰 + 提示, 避免用户误以为这个值还生效。
+(function () {
+  const filesInput = document.querySelector('input[name="files"]');
+  const devInput   = document.getElementById('device_id');
+  const hint       = document.getElementById('device-hint');
+  if (!filesInput || !devInput || !hint) return;
+  const poolRaw = devInput.dataset.pool || '';
+  const pool    = poolRaw ? poolRaw.split(',') : [];
+  const baseHint = hint.innerHTML;
+  function refresh() {
+    const n = filesInput.files ? filesInput.files.length : 0;
+    if (pool.length && n > 1) {
+      devInput.disabled = true;
+      hint.textContent = n + ' 文件 → 自动铺到卡池 [' + pool.join(',') + '] 并行, 此选项忽略';
+    } else {
+      devInput.disabled = false;
+      hint.innerHTML = baseHint;
+    }
+  }
+  filesInput.addEventListener('change', refresh);
+})();
+</script>
 {% endblock %}

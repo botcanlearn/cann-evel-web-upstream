@@ -77,7 +77,9 @@ def upload_page(request: Request):
     """
     template = "upload_agent.html" if SERVICE_ROLE == "agent" else "upload.html"
     return templates.TemplateResponse(
-        request, template, {"default_device_id": DEFAULT_DEVICE_ID},
+        request, template,
+        {"default_device_id": DEFAULT_DEVICE_ID,
+         "device_pool": worker.DEVICE_POOL},
     )
 
 
