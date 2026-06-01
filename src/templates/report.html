@@ -218,13 +218,15 @@
 
 <section class="card">
     <h3>下载</h3>
-    <p class="hint">本次评测包含 <strong style="color:var(--ink);">{{ uploads_count }}</strong> 个上传的算子 .txt{% if quarantine_count %}, 其中 <strong style="color:var(--fail);">{{ quarantine_count }}</strong> 个编译失败 (源码已收集){% endif %}. 全部内容已打入下面的"完整打包".</p>
-    {% if uploads_count %}
+    <p class="hint">本次评测包含 <strong style="color:var(--ink);">{{ uploads_count }}</strong> 个上传的算子 .txt{% if quarantine_count %}, 其中 <strong style="color:var(--fail);">{{ quarantine_count }}</strong> 个编译失败 (源码已收集){% endif %}.</p>
+    {% if bundle_url %}
     <p style="margin:var(--r3) 0 var(--r4);">
-        <a class="btn" href="/report/{{ job_id }}/sources.zip">📦 一键打包下载全部源文件 ({{ uploads_count }} 个 .txt → .zip)</a>
-        <small class="hint" style="margin-left:var(--r3);">只含上传的算子源码, 不含日志/报告 (要日志等完整内容用上面的"完整打包")</small>
+        <a class="btn" href="{{ bundle_url }}">📦 一键打包下载全部内容 ({{ bundle_size_kb }} KB, .tar.gz)</a>
+        <small class="hint" style="margin-left:var(--r3);">含上传的算子 .txt + 编译日志 + 失败源码 + 报告 + eval_stdout + result.json —— 该报告的全部产物</small>
     </p>
     {% endif %}
+    {% if downloads %}
+    <p class="hint" style="margin-bottom:var(--r3);">或按需单独下载:</p>
     <ul class="downloads">
         {% for d in downloads %}
         <li {% if d.primary %}class="primary"{% endif %}>
@@ -233,6 +235,7 @@
         </li>
         {% endfor %}
     </ul>
+    {% endif %}
 </section>
 
 <p style="margin-top:var(--r5);font-family:var(--font-mono);font-size:.95em;"><a href="/jobs" style="color:var(--accent);text-decoration:none;border-bottom:1px dotted var(--accent);">← 返回历史列表</a></p>

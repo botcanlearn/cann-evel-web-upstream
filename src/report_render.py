@@ -78,7 +78,13 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
             })
 
     # 1. **完整打包** (推荐) — 含 uploads + 编译日志 + 失败源码 + 报告 + eval_stdout + result.json
-    _add("artifacts.tar.gz", "📦 完整打包 (含上传 .txt + 编译日志 + 失败源码 + 报告)", primary=True)
+    # 这一份就是该报告的全部产物, 报告页用它做置顶「一键打包下载全部内容」大按钮。
+    bundle_url = None
+    bundle_size_kb = None
+    bundle_path = job_dir / "artifacts.tar.gz"
+    if bundle_path.is_file():
+        bundle_url = f"/download/{job_id}/artifacts.tar.gz"
+        bundle_size_kb = max(1, bundle_path.stat().st_size // 1024)
 
     # 2. 快查单文件 (不想下整包时用)
     _add("eval_stdout.log", "评测脚本完整 stdout/stderr")
@@ -144,6 +150,8 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
         "total_n": len(decorated),
         "ops": decorated,
         "downloads": downloads,
+        "bundle_url": bundle_url,
+        "bundle_size_kb": bundle_size_kb,
         "eval_json_url": eval_json_url,
         "crash_excerpt": crash_excerpt,
         "eval_exit_code": eval_meta.get("exit_code"),
