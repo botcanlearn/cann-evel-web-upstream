@@ -11,14 +11,18 @@ Routes:
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
 import threading
+import zipfile
 from pathlib import Path
 from typing import List
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -652,6 +656,37 @@ def report_page(request: Request, job_id: str):
     ctx = report_render.render_context(job_id, result, job_dir / "artifacts")
     ctx["job"] = job
     return templates.TemplateResponse(request, "report.html", ctx)
+
+
+@app.get("/report/{job_id}/sources.zip")
+def download_sources_zip(job_id: str):
+    """把该报告 (job) 上传的所有算子源码 .txt 现打现下成一个 zip。
+
+    区别于 artifacts.tar.gz 的完整诊断包 (含编译日志/失败源码/报告/eval_stdout),
+    这里只含用户上传的 <op>.txt 源文件 —— op 多 (>10, 报告页不再逐个直链) 时一键全拿。
+    """
+    job = db.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "job not found")
+    job_dir = (DATA_ROOT / "jobs" / job_id).resolve()
+    uploads_dir = (job_dir / "uploads").resolve()
+    # path traversal guard (job_id 来自 URL)
+    try:
+        uploads_dir.relative_to(job_dir)
+    except ValueError:
+        raise HTTPException(400, "invalid path")
+    txts = sorted(uploads_dir.glob("*.txt")) if uploads_dir.is_dir() else []
+    if not txts:
+        raise HTTPException(404, "本报告没有可打包的源文件 (.txt)")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for tx in txts:
+            zf.write(tx, arcname=tx.name)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="sources_{job_id}.zip"'},
+    )
 
 
 @app.get("/download/{job_id}/{rel_path:path}")

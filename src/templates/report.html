@@ -219,6 +219,12 @@
 <section class="card">
     <h3>下载</h3>
     <p class="hint">本次评测包含 <strong style="color:var(--ink);">{{ uploads_count }}</strong> 个上传的算子 .txt{% if quarantine_count %}, 其中 <strong style="color:var(--fail);">{{ quarantine_count }}</strong> 个编译失败 (源码已收集){% endif %}. 全部内容已打入下面的"完整打包".</p>
+    {% if uploads_count %}
+    <p style="margin:var(--r3) 0 var(--r4);">
+        <a class="btn" href="/report/{{ job_id }}/sources.zip">📦 一键打包下载全部源文件 ({{ uploads_count }} 个 .txt → .zip)</a>
+        <small class="hint" style="margin-left:var(--r3);">只含上传的算子源码, 不含日志/报告 (要日志等完整内容用上面的"完整打包")</small>
+    </p>
+    {% endif %}
     <ul class="downloads">
         {% for d in downloads %}
         <li {% if d.primary %}class="primary"{% endif %}>
