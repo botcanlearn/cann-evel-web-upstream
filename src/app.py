@@ -19,7 +19,7 @@ from typing import List
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
-    FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
+    FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response,
 )
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -290,6 +290,31 @@ def experiments_page(
         "report": report,
         "mode": mode,
     })
+
+
+@app.get("/experiments/download")
+def experiments_download(
+    alias: List[str] = Query(default=[]),
+    mode: str = "best",
+):
+    """把选中实验 (alias) 按当前 mode 去重后的每个算子打成一个 zip 现下。
+
+    口径与 /experiments 页面完全一致 (best/latest/all)。每个算子含源码 + per-op
+    日志 + report.json, 另附 _summary.csv / _summary.json。
+    """
+    mode = mode if mode in ("best", "latest", "all") else "best"
+    selected = [a for a in alias if a]
+    if not selected:
+        raise HTTPException(400, "未选择任何实验 (alias)")
+    built = experiment_report.build_experiment_zip(selected, mode, DATA_ROOT)
+    if built is None:
+        raise HTTPException(404, "选中的实验没有可打包的算子记录 (可能还没跑完 / 无 result.json)")
+    data, filename = built
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/jobs/{job_id}")

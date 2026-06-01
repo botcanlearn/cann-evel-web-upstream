@@ -100,11 +100,14 @@
     {% if report %}
     {% set c = report.combined.overall %}
     {# ---------------- 总览 HERO ---------------- #}
-    <div style="display:flex;align-items:baseline;gap:var(--r3);margin:var(--r4) 0 var(--r2);">
+    <div style="display:flex;align-items:baseline;gap:var(--r3);margin:var(--r4) 0 var(--r2);flex-wrap:wrap;">
         <h3 style="margin:0;">总览</h3>
         <span class="badge {{ 'warn' if mode == 'all' else 'ok' }}">{{ {"all": "所有提交", "latest": "每算子最新", "best": "每算子最优"}[mode] }}</span>
         <span class="hint">{{ report.aliases|length }} 个实验合并 · {{ report.aliases|join(", ") }}</span>
+        <a class="btn" style="margin-left:auto;"
+           href="/experiments/download?mode={{ mode }}{% for a in selected %}&alias={{ a|urlencode }}{% endfor %}">📦 打包下载全部算子</a>
     </div>
+    <p class="hint" style="margin:0 0 var(--r4);">按当前「{{ {"all": "所有提交", "latest": "每算子最新", "best": "每算子最优"}[mode] }}」口径, 每个算子打包源码 + per-op 日志 + report.json (含 verdict/score), 另附 _summary.csv —— 切换上方口径后按钮内容随之变化。</p>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--r3);margin-bottom:var(--r4);">
         <div class="card" style="margin:0;padding:var(--r4);">
             <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">总任务数</div>

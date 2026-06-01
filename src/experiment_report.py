@@ -11,10 +11,15 @@
 """
 from __future__ import annotations
 
+import csv
+import io
+import json
 import os
+import zipfile
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import db, report_render
 
@@ -216,3 +221,103 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
         "experiments": experiments,
         "combined": _stats_with_levels(combined_records),
     }
+
+
+def _safe_name(s: str) -> str:
+    """把 alias / op 名里不适合做文件名的字符替换掉。"""
+    out = "".join(c if (c.isalnum() or c in "._-") else "_" for c in (s or ""))
+    return out or "unnamed"
+
+
+def build_experiment_zip(
+    aliases: List[str], mode: str, data_root: Path,
+) -> Optional[Tuple[bytes, str]]:
+    """把一个/多个实验 (alias) 下、按 mode 去重后的每个算子, 打成一个 zip。
+
+    口径与 build_report 完全一致 (同样 best/latest/all 去重), 所见即所得。
+    每个算子一个目录 (all 口径同名多版本时目录名追加 __v<ver>_<job8> 区分):
+        <op>/<op>.txt        用户上传的 kernel 源码
+        <op>/<op>.log        per-op 日志 (MKB 的 op_logs/<op>.log, 或 raw.log_path)
+        <op>/report.json     该算子完整评测结果 (含 verdict/score + 原始 raw,
+                             cann_bench 的 compilation_error 等都在 raw 里)
+    根目录另附:
+        _summary.csv         一行一个算子的速查表
+        _summary.json        build_report 的完整聚合统计
+
+    Returns (zip_bytes, filename), 没有任何算子记录时返 None (上层报 404)。
+    """
+    report = build_report(aliases, mode, data_root)
+    records: List[dict] = []
+    for e in report.get("experiments", []):
+        records.extend(e.get("records", []))
+    if not records:
+        return None
+
+    # 缓存每个 job 的 result.json ops (按算子名索引), 拿 raw + log_path
+    raw_cache: Dict[str, Dict[str, dict]] = {}
+
+    def _job_ops(job_id: str) -> Dict[str, dict]:
+        if job_id not in raw_cache:
+            ops_by_name: Dict[str, dict] = {}
+            try:
+                d = json.loads((data_root / "jobs" / job_id / "result.json").read_text())
+                for o in (d.get("ops") or []):
+                    ops_by_name[o.get("op") or ""] = o
+            except (OSError, json.JSONDecodeError):
+                pass
+            raw_cache[job_id] = ops_by_name
+        return raw_cache[job_id]
+
+    # all 口径同名算子可能多条 → 目录名要区分
+    name_counts = Counter(r.get("op_name") or "" for r in records)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for r in records:
+            op = r.get("op_name") or "unknown"
+            job_id = r.get("job_id") or ""
+            job_dir = data_root / "jobs" / job_id
+            folder = _safe_name(op)
+            if name_counts[op] > 1:
+                folder = f"{folder}__v{r.get('version')}_{job_id[:8]}"
+
+            # 1. 源码
+            src = job_dir / "uploads" / f"{op}.txt"
+            if src.is_file():
+                zf.write(src, arcname=f"{folder}/{op}.txt")
+
+            # 2. per-op 日志 (MKB raw.log_path 优先, 退到 op_logs/<op>.log)
+            op_dict = _job_ops(job_id).get(op, {})
+            raw = op_dict.get("raw") if isinstance(op_dict.get("raw"), dict) else {}
+            log_rel = (raw or {}).get("log_path")
+            log_src = None
+            if log_rel and (job_dir / log_rel).is_file():
+                log_src = job_dir / log_rel
+            elif (job_dir / "op_logs" / f"{op}.log").is_file():
+                log_src = job_dir / "op_logs" / f"{op}.log"
+            if log_src is not None:
+                zf.write(log_src, arcname=f"{folder}/{op}.log")
+
+            # 3. per-op 报告 (聚合记录 + 原始 op 字典)
+            report_obj = {**r, "raw_op": op_dict}
+            zf.writestr(
+                f"{folder}/report.json",
+                json.dumps(report_obj, indent=2, ensure_ascii=False, default=str),
+            )
+
+        # 速查表 + 完整聚合统计
+        sio = io.StringIO()
+        w = csv.writer(sio)
+        w.writerow(["op_name", "level", "verdict", "score", "case_pass",
+                    "case_total", "version", "alias", "job_id", "created_at"])
+        for r in records:
+            w.writerow([r.get("op_name"), r.get("level"), r.get("verdict"),
+                        r.get("score"), r.get("case_pass"), r.get("case_total"),
+                        r.get("version"), r.get("alias"), r.get("job_id"),
+                        r.get("created_at")])
+        zf.writestr("_summary.csv", sio.getvalue())
+        zf.writestr("_summary.json",
+                    json.dumps(report, indent=2, ensure_ascii=False, default=str))
+
+    alias_tag = _safe_name("_".join(aliases))[:60] or "experiment"
+    return buf.getvalue(), f"experiment_{alias_tag}_{mode}.zip"
