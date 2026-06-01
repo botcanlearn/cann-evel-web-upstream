@@ -128,7 +128,7 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
 
 <script>
 // 批量上传预筛 (纯前端, 后端 anti_hack.parse_txt 仍是最终判定):
-//   1) 先剔除 *.raw.txt (保存的原始内核, 不是提交件)
+//   1) 先剔除 *.raw.txt (生成时模型没产出合法内核的原始输出废稿, 不是提交件)
 //   2) 再按「关键变量是否在线首赋值」轻量识别格式, 剔除既非 mkb 也非 cann-bench /
 //      缺必需变量 / 格式歧义的文件 —— 避免坏文件混进批量提交导致整批报错
 //   3) 用 DataTransfer 把保留集合写回 input.files, 正常表单提交即只发保留的
@@ -154,7 +154,7 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
   const CB_REQ  = ['kernel_src','launch_h_src','plugin_src','cmake_src'];
 
   function classify(name, text) {
-    if (/\.raw\.txt$/i.test(name)) return {drop:true, reason:'raw 内核 (.raw.txt), 非提交件'};
+    if (/\.raw\.txt$/i.test(name)) return {drop:true, reason:'模型原始输出废稿 (.raw.txt), 非合法内核'};
     const hasMkb = reAssign('project_json_src').test(text) && reAssign('model_src').test(text);
     const hasCb  = reAssign('plugin_src').test(text) && reAssign('launch_h_src').test(text);
     if (hasMkb && hasCb) return {drop:true, reason:'格式歧义 (同含 mkb+cann-bench 变量)'};
