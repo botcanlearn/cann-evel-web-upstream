@@ -45,15 +45,18 @@ PARSE_PLOG = os.environ.get("CANN_DEBUG_PARSE_PLOG", "")
 
 # ---------------- 输出分类 (与 parse_plog.py 的事件分类对齐) ---------------- #
 
+# 只匹配"真·失败事件"信号, 不匹配配置行 (如 "(timeout 240s)") 或正常 API 名
+# (如 EnQue/DeQue/AllocTensor —— 它们在正常 kernel 日志里到处都是, 不能当死锁证据)。
 _EVENT_PATTERNS = [
     ("信号崩溃", "crash", "error",
-     re.compile(r"SIGSEGV|SIGABRT|segmentation fault|segment fault|core dumped|\babort\b|\bkilled\b|\bfatal\b", re.I)),
-    ("硬件异常", "aic_error", "error",
-     re.compile(r"507035|aic error|vector core exception|aicore", re.I)),
-    ("Buffer死锁", "deadlock", "error",
-     re.compile(r"dead\s?lock|enque|deque|alloctensor|freetensor|wait.*flag", re.I)),
+     re.compile(r"SIGSEGV|SIGABRT|segmentation fault|segment fault|core dumped|"
+                r"\bAborted\b|killed by signal|\bFatal error\b", re.I)),
+    ("硬件异常(aic error)", "aic_error", "error",
+     re.compile(r"\b507035\b|aic\s*error|vector core exception|aicore.*exception", re.I)),
+    ("内存/死锁", "deadlock", "error",
+     re.compile(r"dead\s?lock|illegal (read|write)|out of bound|buffer overflow|use after free", re.I)),
     ("超时挂起", "hang", "error",
-     re.compile(r"\btimeout\b|timed out|no response|hang", re.I)),
+     re.compile(r"timed out|TIMEOUT after|no response|\bhang(s|ing|ung)?\b|(wait|execute)\s+timeout", re.I)),
 ]
 
 # 针对挂起/精度的具体 hint (按 crash_workflow.md 的症状-原因表)
@@ -200,13 +203,22 @@ def _debug_coredump(base_cmd: str, dbg_dir: Path, workspace: Path, timeout: int)
 
 
 def _debug_run(base_cmd: str, dbg_dir: Path, timeout: int) -> Dict:
-    """原样跑, 抓全 stdout (PRINTF / DumpTensor 输出在里面)。"""
+    """原样跑, 抓全 stdout (PRINTF / DumpTensor 输出在里面)。
+
+    run 模式的全部意义是把 stdout 给模型看, 所以把末尾 tail 直接放进 summary
+    (经 cpk 的 _summarize_debug_result 透传给模型), 而不是只丢一句"见 raw_log"
+    —— 模型 fetch 不了 raw_log URL。
+    """
     res = _run_cmd(base_cmd, timeout)
     (dbg_dir / "run_capture.log").write_text(res["output"], errors="replace")
-    tail = "\n".join(res["output"].splitlines()[-80:])
+    tail = "\n".join(res["output"].splitlines()[-60:])
     findings = _classify_output(res["output"])
-    return {"verdict": "clean" if not findings and not res["timed_out"] else "inconclusive",
-            "summary": "已原样上板运行, 完整 stdout 见 raw_log",
+    if res["timed_out"]:
+        verdict, head = "hang", f"上板运行超时 ({timeout}s 内未跑完)"
+    else:
+        verdict, head = "inconclusive", "已原样上板运行完成 (run 模式不判根因, 看下面 stdout 末尾)"
+    summary = f"{head}。stdout 末尾:\n{tail}"
+    return {"verdict": verdict, "summary": summary,
             "findings": findings, "stdout_tail": tail, "timed_out": res["timed_out"]}
 
 
