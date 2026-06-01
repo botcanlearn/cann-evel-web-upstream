@@ -20,6 +20,7 @@ launch_h 之所以能从 kernel 抽: kernel 走 bisheng、plugin 走 g++ 分开�
 from __future__ import annotations
 
 import re
+import subprocess
 from typing import Dict, List, Tuple
 
 
@@ -103,6 +104,29 @@ def _strip_comments(src: str) -> str:
     return "".join(out)
 
 
+def _preprocess_kernel(kernel_src: str) -> str:
+    """过 C 预处理器: 展开宏 (含 X-macro 批量生成的 launch 函数) + 剥注释, 供签名抽取。
+
+    去掉 #include 行 (避免 gcc 拉缺失头报错), 保留 #define/#ifndef 等 (X-macro 靠它们);
+    gcc -E -P 只做宏展开/去注释, 不 type-check, 所以缺类型也能成功。
+    gcc 不可用 / 非零退出 / 空输出 → 回退 _strip_comments (至少把注释处理掉, 保证不退化)。
+    """
+    no_inc = "\n".join(
+        "" if ln.lstrip().startswith("#include") else ln
+        for ln in kernel_src.splitlines()
+    )
+    try:
+        proc = subprocess.run(
+            ["gcc", "-x", "c++", "-E", "-P", "-nostdinc", "-"],
+            input=no_inc, capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _strip_comments(kernel_src)
+
+
 def _match_paren(src: str, open_idx: int) -> int:
     """src[open_idx] == '(', 返回匹配 ')' 的下标; 不匹配返 -1."""
     depth = 0
@@ -180,9 +204,9 @@ def _param_names(params: str) -> List[str]:
 def gen_launch_h(op: str, kernel_src: str) -> str:
     """从 kernel_src 生成 launch_h_src。抽取失败抛 TemplateGenError。
 
-    先剥注释再抽取: 注释里的 `;}{` / 文本不会干扰签名提取 (见 _strip_comments)。
+    先过预处理器 (展开 X-macro 生成的 launch + 剥注释) 再抽取; gcc 不可用则回退剥注释。
     """
-    clean = _strip_comments(kernel_src)
+    clean = _preprocess_kernel(kernel_src)
     launches = _extract_launch_decls(op, clean)
     if not launches:
         raise TemplateGenError(
