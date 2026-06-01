@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,12 +45,35 @@ EXPECTED_VARS_MKB = (
     "kernel_src", "python_bind_src", "model_src",
 )
 
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# 两种格式的首变量赋值起点 (cann-bench=kernel_src, MKB=project_json_src)
+_SRC_START_RE = re.compile(
+    r"^[ \t]*(?:kernel_src|project_json_src)[ \t]*=[ \t]*(?:'''|\"\"\"|r?['\"])",
+    re.MULTILINE,
+)
+
+
+def _strip_preamble(content: str) -> str:
+    """剥掉提交文件开头混入的推理前言 (思考模型把 <think>...</think> 或自然语言写在
+    kernel_src='''/project_json_src='''  之前), 否则 exec() 会在前言处报 SyntaxError。
+    从第一个已知首变量赋值处截断; 找不到就原样返回 (让 parse 照常按真错误报)。"""
+    t = _THINK_RE.sub("", content)
+    m = _SRC_START_RE.search(t)
+    if not m:
+        return content
+    t = t[m.start():].rstrip()
+    # 代码被 ```python ... ``` 包着时, 截断到首变量后尾部可能残留闭合 ```
+    if t.endswith("```"):
+        t = t[:-3].rstrip()
+    return t
+
 
 def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], str]:
     """Exec 一段 .txt, 自动识别格式, 返回 (parts_dict, format_tag).
 
     format_tag in {"cann_bench", "mkb"}.
     """
+    content = _strip_preamble(content)
     ns: dict = {}
     try:
         exec(compile(content, src_path, "exec"), ns, ns)
