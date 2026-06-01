@@ -63,6 +63,46 @@ def gen_cmake(op: str) -> str:
 
 # ---------------- launch_h (从 kernel 抽取声明) ---------------- #
 
+def _strip_comments(src: str) -> str:
+    """剥掉 C/C++ 注释 (// 与 /* */), 保留字符串/字符字面量与行数。
+
+    抽取签名前必须先剥注释: 否则注释里的 `;}{` 会被当成语句边界 (返回类型回退停错),
+    注释文本也会泄漏进生成的声明 (如 `// ...910C UB; fp16/bf16...` 里的分号 + 文本)。
+    """
+    out: List[str] = []
+    i, n = 0, len(src)
+    state = "code"  # code | line | block | string | char
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if c == "/" and nxt == "/":
+                state = "line"; out.append(" "); i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "block"; out.append(" "); i += 2; continue
+            if c == '"':
+                state = "string"; out.append(c); i += 1; continue
+            if c == "'":
+                state = "char"; out.append(c); i += 1; continue
+            out.append(c); i += 1; continue
+        if state == "line":
+            if c == "\n":
+                state = "code"; out.append("\n")
+            i += 1; continue
+        if state == "block":
+            if c == "*" and nxt == "/":
+                state = "code"; out.append(" "); i += 2; continue
+            out.append("\n" if c == "\n" else " "); i += 1; continue
+        # string / char: 原样保留, 处理转义
+        out.append(c)
+        if c == "\\" and i + 1 < n:
+            out.append(src[i + 1]); i += 2; continue
+        if (state == "string" and c == '"') or (state == "char" and c == "'"):
+            state = "code"
+        i += 1
+    return "".join(out)
+
+
 def _match_paren(src: str, open_idx: int) -> int:
     """src[open_idx] == '(', 返回匹配 ')' 的下标; 不匹配返 -1."""
     depth = 0
@@ -138,13 +178,17 @@ def _param_names(params: str) -> List[str]:
 
 
 def gen_launch_h(op: str, kernel_src: str) -> str:
-    """从 kernel_src 生成 launch_h_src。抽取失败抛 TemplateGenError。"""
-    launches = _extract_launch_decls(op, kernel_src)
+    """从 kernel_src 生成 launch_h_src。抽取失败抛 TemplateGenError。
+
+    先剥注释再抽取: 注释里的 `;}{` / 文本不会干扰签名提取 (见 _strip_comments)。
+    """
+    clean = _strip_comments(kernel_src)
+    launches = _extract_launch_decls(op, clean)
     if not launches:
         raise TemplateGenError(
             f"kernel_src 里找不到任何 `void launch_{op}_kernel_<dtype>(...)` — "
             f"launch 入口必须用 extern \"C\" 按此命名 (launch_h 靠它生成)")
-    tiling_decl = _extract_tiling_decl(op, kernel_src)
+    tiling_decl = _extract_tiling_decl(op, clean)
     guard = f"{op.upper()}_LAUNCH_H"
 
     lines: List[str] = [
