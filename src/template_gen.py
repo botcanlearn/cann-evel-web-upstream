@@ -116,10 +116,14 @@ def _extract_tiling_decl(op: str, kernel_src: str) -> str:
     # 往前找返回类型: 从 name 起点回退到上一个语句边界 (; } { 或开头)
     start = m.start()
     bpos = max(kernel_src.rfind(ch, 0, start) for ch in ";}{")
-    ret = kernel_src[bpos + 1:start].strip()
+    ret = kernel_src[bpos + 1:start]
+    # 先剥注释再折叠空白: 否则函数前的 `//` 行注释会被折成一行, 把整个声明注释掉
+    # (导致 plugin 编译期报 calc_..._tiling_params undeclared)。
+    ret = re.sub(r"/\*.*?\*/", " ", ret, flags=re.S)   # 块注释
+    ret = re.sub(r"//[^\n]*", " ", ret)                # 行注释
+    ret = re.sub(r"\s+", " ", ret).strip()
     if not ret:
         raise TemplateGenError(f"`{name}` 取不到返回类型 (前面紧邻语句边界?)")
-    ret = re.sub(r"\s+", " ", ret)
     return f"{ret} {name}({params});"
 
 
