@@ -44,10 +44,22 @@ EXPECTED_VARS_MKB = (
     "kernel_src", "python_bind_src", "model_src",
 )
 
+def _op_from_src_path(src_path: str) -> str:
+    """从 src_path 推算子名: `<sigmoid.txt>` / `/path/sigmoid.txt` → `sigmoid`."""
+    base = os.path.basename(src_path.strip("<>").strip())
+    if base.endswith(".txt"):
+        base = base[:-4]
+    return base
+
+
 def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], str]:
     """Exec 一段 .txt, 自动识别格式, 返回 (parts_dict, format_tag).
 
     format_tag in {"cann_bench", "mkb"}.
+
+    cann-bench 2-string: 只交 kernel_src + plugin_src (无 launch_h_src) 时, 由
+    template_gen 从 kernel 抽取 launch_h_src + 按算子名生成 cmake_src, 补全成 4 段
+    返回 (parts 含全 4 段, "cann_bench")。算子名取自 src_path 的文件名。
     """
     ns: dict = {}
     try:
@@ -57,6 +69,24 @@ def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], st
 
     has_mkb = "project_json_src" in ns and "model_src" in ns
     has_cb  = "plugin_src" in ns and "launch_h_src" in ns
+    # 2-string: kernel + plugin, 无 launch_h (cmake 有没有都重新生成), 非 mkb
+    has_cb_2s = ("kernel_src" in ns and "plugin_src" in ns
+                 and "launch_h_src" not in ns and not has_mkb)
+    if has_cb_2s:
+        for v in ("kernel_src", "plugin_src"):
+            if not isinstance(ns[v], str):
+                raise ValueError(f"{v} 不是 string (got {type(ns[v]).__name__})")
+        try:
+            from . import template_gen
+        except ImportError:  # 平铺导入 (测试/脚本) 兜底
+            import template_gen
+        op = _op_from_src_path(src_path)
+        try:
+            parts = template_gen.complete_4string(op, ns["kernel_src"], ns["plugin_src"])
+        except template_gen.TemplateGenError as e:
+            raise ValueError(f"2-string 模板补全失败: {e}") from e
+        return (parts, "cann_bench")
+
     if has_mkb and has_cb:
         raise ValueError("ambiguous format: 同时含 cann-bench 和 MKB 变量")
     if has_mkb:
