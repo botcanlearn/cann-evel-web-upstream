@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,47 +44,11 @@ EXPECTED_VARS_MKB = (
     "kernel_src", "python_bind_src", "model_src",
 )
 
-_THINK_PAIR_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_THINK_CLOSE_RE = re.compile(r"</think\s*>", re.IGNORECASE)
-# 两种格式的首变量赋值起点 (MKB 入口=project_json_src 优先, 否则 cann-bench=kernel_src)。
-# MKB 也含 kernel_src (第 4 个变量), 所以必须先认 project_json_src, 避免锚错把前 3 个变量切掉。
-_VAR_START_RES = {
-    v: re.compile(rf"^[ \t]*{v}[ \t]*=[ \t]*(?:'''|\"\"\"|r?['\"])", re.MULTILINE)
-    for v in ("project_json_src", "kernel_src")
-}
-
-
-def _strip_preamble(content: str) -> str:
-    """剥掉提交文件开头混入的推理前言 (思考模型把 <think>...</think> 或自然语言写在
-    kernel_src='''/project_json_src='''  之前), 否则 exec() 会在前言处报 SyntaxError。
-
-    思考段里可能出现代码草稿 (例如 "Structure check: kernel_src = '''...'''"), 所以:
-      1) 删成对 <think>...</think>;
-      2) 仍残留 </think> (缺开标签/被截断) 时, 砍到「最后一个」</think> 之后 —— 思考段的
-         草稿都在它前面, 一并切掉;
-      3) 锚首变量赋值时取「最后一次」出现 (无标签时草稿在前, 真正答案在后)。
-    找不到正文起点 → 原样返回, 让 parse 照常按真错误报。"""
-    t = _THINK_PAIR_RE.sub("", content)
-    closes = list(_THINK_CLOSE_RE.finditer(t))
-    if closes:
-        t = t[closes[-1].end():]
-    for v in ("project_json_src", "kernel_src"):
-        ms = list(_VAR_START_RES[v].finditer(t))
-        if ms:
-            out = t[ms[-1].start():].rstrip()
-            # 代码被 ```python ... ``` 包着时, 尾部可能残留闭合 ```
-            if out.endswith("```"):
-                out = out[:-3].rstrip()
-            return out
-    return content
-
-
 def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], str]:
     """Exec 一段 .txt, 自动识别格式, 返回 (parts_dict, format_tag).
 
     format_tag in {"cann_bench", "mkb"}.
     """
-    content = _strip_preamble(content)
     ns: dict = {}
     try:
         exec(compile(content, src_path, "exec"), ns, ns)
