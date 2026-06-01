@@ -83,6 +83,8 @@ docker build \
 
 下面给 human + agent 两个示例命令, **按需选起**(只起 human 就跳过 agent 那段, 反之亦然; 想起更多实例就再复制一份, 改 env 里端口/角色/NPU/工作区/数据目录/容器名).
 
+> **并发开关 = `CANN_EVAL_DEVICE_POOL`**. 下面示例给 human 分了卡 `0–7`、agent 分了卡 `8–15`, 各起 8 路 worker → 多文件提交自动铺到各卡并行. 想单卡串行就删掉 `CANN_EVAL_DEVICE_POOL` / `CANN_EVAL_WORKERS` 两行, 回落到 `EVAL_NPU_DEVICE_ID` 指定的单卡. **两个容器卡池不要重叠**, 否则会抢同一张卡.
+
 #### Human 服务 (8765, 给团队浏览器用)
 
 ```bash
@@ -108,6 +110,8 @@ docker run -d --name cann-eval-web --privileged --net=host --shm-size=100g \
     -e CANN_BENCH_REPO=<DATA_ROOT>/cann-bench \
     -e AKB_REPO=<DATA_ROOT>/AscendCKernelBench \
     -e EVAL_NPU_DEVICE_ID=2 \
+    -e CANN_EVAL_DEVICE_POOL=0,1,2,3,4,5,6,7 \
+    -e CANN_EVAL_WORKERS=8 \
     -e CANN_EVAL_DATA=<DATA_ROOT>/data \
     -e CANN_SET_ENV=/usr/local/Ascend/ascend-toolkit/set_env.sh \
     -e CANN_EVAL_TIMEOUT_SEC=2400 \
@@ -124,7 +128,9 @@ docker run -d --name cann-eval-web-agent --privileged --net=host --shm-size=100g
     -e PEER_BASE_URL=http://<host>:8765 \
     -e CANN_BENCH_REPO=<DATA_ROOT>/cann-bench \
     -e AKB_REPO=<DATA_ROOT>/workspaces_agent/AscendCKernelBench \
-    -e EVAL_NPU_DEVICE_ID=3 \
+    -e EVAL_NPU_DEVICE_ID=11 \
+    -e CANN_EVAL_DEVICE_POOL=8,9,10,11,12,13,14,15 \
+    -e CANN_EVAL_WORKERS=8 \
     -e CANN_EVAL_DATA=<DATA_ROOT>/data_agent \
     -e CANN_SET_ENV=/usr/local/Ascend/ascend-toolkit/set_env.sh \
     -e CANN_EVAL_TIMEOUT_SEC=2400 \
@@ -164,7 +170,9 @@ docker restart <container_name>
 | `AKB_PYTHON` | `python3` | 跑 AKB tools/check_hack.py 用的 python (要含 torch) |
 | `CANN_EVAL_DATA` | `/app/data` | 持久化 (jobs.db + jobs/) 落盘根 |
 | `CANN_SET_ENV` | `/usr/local/Ascend/ascend-toolkit/set_env.sh` | CANN env 脚本路径 |
-| `EVAL_NPU_DEVICE_ID` | 0 | 上传表单的默认板号 (用户每次提交可改) |
+| `CANN_EVAL_DEVICE_POOL` | (空) | 逗号分隔卡号 (例 `0,1,2,3,4,5,6,7`). 设了就开多 worker 并发, 多文件提交自动轮询铺到池内各卡并行; 留空=单卡串行 |
+| `CANN_EVAL_WORKERS` | (卡池大小) | worker 线程数, 0/未设=卡池大小, 硬上限 16. 仅设了卡池时生效 |
+| `EVAL_NPU_DEVICE_ID` | 0 | 单文件提交的默认/兜底板号 (用户每次可改); 开了卡池且多文件提交时此项被忽略, 由后端铺池 |
 | `CANN_EVAL_TIMEOUT_SEC` | 1800 | 单 job worker 超时秒, MKB 大批可调到 2400+ |
 
 ⚠️ **不要把真实 IP / 域名写进 git**. `PUBLIC_BASE_URL` / `PEER_BASE_URL` 在部署时通过 `docker run -e` 传入, 维护命令行 / systemd unit 在私有运维仓或本机 .env 里, 不进代码仓.
@@ -228,9 +236,9 @@ Agent 服务的数据在 `<DATA_ROOT>/data_agent/`(同样布局).
        ↓
 [FastAPI app]                ← 单进程, 角色 (human/agent) 由 SERVICE_ROLE env 决定
        ↓ 入队
-[SQLite jobs 表]              ← 队列 + 历史 + 进度跟踪
-       ↓ 后台 daemon thread 串行 pop
-[Worker]
+[SQLite jobs 表]              ← 队列 + 历史 + 进度跟踪 (BEGIN IMMEDIATE 原子抢 job)
+       ↓ N 路 worker 线程并发 pop (未设卡池则退化为单 worker 串行)
+[Worker ×N]                   ← N=CANN_EVAL_WORKERS 或卡池大小(上限16); 同一物理卡一把锁串行, 跨卡并行
    ├─ parse + format detect (4-string=cann-bench / 6-string=AKB)
    ├─ anti-hack:
    │     cann-bench 格式: web 内嵌 regex 规则
@@ -267,7 +275,7 @@ cann-eval-web (本仓, web 调度层)
 
 ## 已知限制 (MVP)
 
-- **单 worker 串行**: 每个容器内一个 worker daemon thread, FIFO 处理. 高并发 / 多人同时提交时排队. 缓解: 已分人/agent 两个容器, 互不干扰
+- **并发受卡池限制**: 设 `CANN_EVAL_DEVICE_POOL` 后起 N 路 worker 线程 (N=`CANN_EVAL_WORKERS` 或卡池大小, 上限 16), 同一物理卡一把锁串行、跨卡并行 → 并发上限=卡数; 不设卡池则退化为单 worker 串行 FIFO. 人/agent 再分两个容器各用独立卡池, 互不干扰
 - **无 auth**: 任意能连上 8765/8766 的来源都能 GET /jobs 和 POST /api/v1/submit. 真要严格做云安全组 IP 白名单或服务层加 token
 - **数据无清理**: jobs/ 永久保留, 长期会涨. 按需加定期清理 (例如保留最近 N 天 / 最近 200 个 job)
 - **AKB 编译器单 worker bug**: 多 worker 同时跑 AKB 会撞 ascend_op_projects/ 工作区 (我们用 per-container 独立 workspace 绕开了)

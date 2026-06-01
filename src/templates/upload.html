@@ -15,6 +15,12 @@
             <label>算子 .txt</label>
             <input type="file" name="files" accept=".txt" multiple required>
         </div>
+        <div class="form-row" id="file-filter-row" style="display:none">
+            <label>&nbsp;</label>
+            <div id="file-filter-report" class="hint" style="font-size:.86em;line-height:1.55;
+                 padding:8px 10px;border-left:3px solid var(--accent);background:var(--paper-deep);
+                 border-radius:3px;max-width:62ch"></div>
+        </div>
         <div class="form-row">
             <label>NPU 板号</label>
             <input type="number" name="device_id" id="device_id" min="0" max="15"
@@ -121,18 +127,66 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
 </section>
 
 <script>
-// 多文件提交时, 后端会忽略表单的 device_id 自动铺到卡池 (见 /upload 路由)。
-// 把 NPU 板号输入框置灰 + 提示, 避免用户误以为这个值还生效。
+// 批量上传预筛 (纯前端, 后端 anti_hack.parse_txt 仍是最终判定):
+//   1) 先剔除 *.raw.txt (保存的原始内核, 不是提交件)
+//   2) 再按「关键变量是否在线首赋值」轻量识别格式, 剔除既非 mkb 也非 cann-bench /
+//      缺必需变量 / 格式歧义的文件 —— 避免坏文件混进批量提交导致整批报错
+//   3) 用 DataTransfer 把保留集合写回 input.files, 正常表单提交即只发保留的
+//   4) 同批混格式 (mkb+cann-bench) 后端不接受 → 直接禁提交并说明
+// 同时复用旧逻辑: 多文件 + 卡池时把 NPU 板号置灰 (后端铺池, 此值忽略)。
 (function () {
+  const form       = document.querySelector('form[action="/upload"]');
   const filesInput = document.querySelector('input[name="files"]');
   const devInput   = document.getElementById('device_id');
   const hint       = document.getElementById('device-hint');
-  if (!filesInput || !devInput || !hint) return;
-  const poolRaw = devInput.dataset.pool || '';
-  const pool    = poolRaw ? poolRaw.split(',') : [];
-  const baseHint = hint.innerHTML;
-  function refresh() {
-    const n = filesInput.files ? filesInput.files.length : 0;
+  const report     = document.getElementById('file-filter-report');
+  const reportRow  = document.getElementById('file-filter-row');
+  const submitBtn  = form ? form.querySelector('button[type="submit"]') : null;
+  if (!form || !filesInput || !report) return;
+
+  const poolRaw  = devInput ? (devInput.dataset.pool || '') : '';
+  const pool     = poolRaw ? poolRaw.split(',') : [];
+  const baseHint = hint ? hint.innerHTML : '';
+
+  // 镜像 anti_hack.parse_txt 的判定: 关键变量在「行首赋值」即视为存在 (best-effort)。
+  const reAssign = (name) => new RegExp('(?:^|\\n)[ \\t]*' + name + '[ \\t]*=');
+  const MKB_REQ = ['project_json_src','host_tiling_src','host_operator_src','kernel_src','python_bind_src','model_src'];
+  const CB_REQ  = ['kernel_src','launch_h_src','plugin_src','cmake_src'];
+
+  function classify(name, text) {
+    if (/\.raw\.txt$/i.test(name)) return {drop:true, reason:'raw 内核 (.raw.txt), 非提交件'};
+    const hasMkb = reAssign('project_json_src').test(text) && reAssign('model_src').test(text);
+    const hasCb  = reAssign('plugin_src').test(text) && reAssign('launch_h_src').test(text);
+    if (hasMkb && hasCb) return {drop:true, reason:'格式歧义 (同含 mkb+cann-bench 变量)'};
+    let fmt, req;
+    if (hasMkb)      { fmt='mkb';        req=MKB_REQ; }
+    else if (hasCb)  { fmt='cann_bench'; req=CB_REQ;  }
+    else return {drop:true, reason:'格式不通过 (既非 mkb 也非 cann-bench)'};
+    const missing = req.filter(v => !reAssign(v).test(text));
+    if (missing.length) return {drop:true, reason:fmt + ' 缺变量: ' + missing.join(', ')};
+    return {drop:false, fmt:fmt};
+  }
+
+  function readText(file) {
+    return new Promise((resolve) => {
+      const r = new FileReader();
+      r.onload  = () => resolve(String(r.result || ''));
+      r.onerror = () => resolve('');
+      r.readAsText(file);
+    });
+  }
+
+  function esc(s){ return String(s).replace(/[&<>]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+  function setSubmit(ok, why) {
+    if (submitBtn) { submitBtn.disabled = !ok; submitBtn.title = ok ? '' : why; }
+    if (!ok && why) {
+      report.innerHTML += '<div style="margin-top:6px;color:var(--fail,#d65)"><strong>⚠ 暂不能提交</strong>: ' + esc(why) + '</div>';
+    }
+  }
+
+  function refreshDeviceHint(n) {
+    if (!devInput || !hint) return;
     if (pool.length && n > 1) {
       devInput.disabled = true;
       hint.textContent = n + ' 文件 → 自动铺到卡池 [' + pool.join(',') + '] 并行, 此选项忽略';
@@ -141,7 +195,54 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
       hint.innerHTML = baseHint;
     }
   }
-  filesInput.addEventListener('change', refresh);
+
+  let busy = false;
+  async function onChange() {
+    if (busy) return;
+    const picked = Array.from(filesInput.files || []);
+    if (picked.length === 0) {
+      reportRow.style.display = 'none';
+      refreshDeviceHint(0);
+      setSubmit(true, '');
+      return;
+    }
+    busy = true;
+    const texts = await Promise.all(picked.map(readText));
+    const kept = [], dropped = [], fmts = new Set();
+    picked.forEach((f, i) => {
+      const c = classify(f.name, texts[i]);
+      if (c.drop) dropped.push({name:f.name, reason:c.reason});
+      else { kept.push(f); fmts.add(c.fmt); }
+    });
+
+    let filterOk = true;
+    try {
+      const dt = new DataTransfer();
+      kept.forEach(f => dt.items.add(f));
+      filesInput.files = dt.files;          // 程序化赋值不会再触发 change, 无循环
+    } catch (e) { filterOk = false; }        // 老浏览器不支持 → 退化为仅提示
+    busy = false;
+
+    // 渲染预筛结果
+    let h = '<div><strong>保留 ' + kept.length + '</strong>'
+          + (fmts.size ? ' (' + Array.from(fmts).join(' + ') + ')' : '') + ' 个待提交'
+          + (kept.length ? ': ' + esc(kept.map(f=>f.name).join(', ')) : '') + '</div>';
+    if (dropped.length) {
+      h += '<div style="margin-top:4px;color:var(--fail,#d65)"><strong>剔除 ' + dropped.length + '</strong>:<ul style="margin:4px 0 0 1.2em">';
+      dropped.forEach(d => { h += '<li>' + esc(d.name) + ' — ' + esc(d.reason) + '</li>'; });
+      h += '</ul></div>';
+    }
+    report.innerHTML = h;
+    reportRow.style.display = '';
+    refreshDeviceHint(kept.length);
+
+    if (!filterOk && dropped.length) { setSubmit(false, '当前浏览器无法自动剔除, 请手动只选保留的文件'); return; }
+    if (kept.length === 0)           { setSubmit(false, '无可提交文件 (全部被剔除)'); return; }
+    if (fmts.size > 1)               { setSubmit(false, '同批混格式 (mkb + cann-bench), 后端不接受, 请分两次上传'); return; }
+    setSubmit(true, '');
+  }
+
+  filesInput.addEventListener('change', onChange);
 })();
 </script>
 {% endblock %}
