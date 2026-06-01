@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from . import db
+from . import debug_runner
 from . import eval_runner
 from . import report_render
 
@@ -273,15 +274,19 @@ def _worker_loop(worker_idx: int) -> None:
             continue
         dev = _resolve_device(job)
         lock = _CARD_LOCKS.get(dev)
+        # 按 kind 分发: eval → eval_runner, debug → debug_runner。共用卡池/卡锁,
+        # 同卡同时最多一个上板任务 (debug 跑会挂的代码, 卡锁尤其重要)。
+        runner = (debug_runner.process_debug_job if job.get("kind") == "debug"
+                  else _process_job)
         try:
             if lock is not None:
                 with lock:
-                    _process_job(job, device_id=dev)
+                    runner(job, device_id=dev)
             else:
-                _process_job(job, device_id=dev)
+                runner(job, device_id=dev)
         except Exception:
-            # _process_job 内部已兜底写 failed; 这里只防线程意外退出
-            log.error("%s _process_job crashed:\n%s", tag, traceback.format_exc())
+            # runner 内部已兜底写 failed; 这里只防线程意外退出
+            log.error("%s job runner crashed:\n%s", tag, traceback.format_exc())
 
 
 def _recover_orphan_jobs() -> int:

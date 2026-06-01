@@ -48,7 +48,10 @@ def _conn() -> sqlite3.Connection:
                 compile_total INTEGER DEFAULT 0,
                 group_id TEXT DEFAULT '',
                 version INTEGER DEFAULT 0,
-                op_name TEXT DEFAULT ''
+                op_name TEXT DEFAULT '',
+                kind TEXT DEFAULT 'eval',
+                debug_mode TEXT DEFAULT '',
+                debug_of TEXT DEFAULT ''
             )
         """)
         # 老 db 升级 (incremental ALTER, 老表缺啥列就加啥)
@@ -73,6 +76,14 @@ def _conn() -> sqlite3.Connection:
             c.execute("ALTER TABLE jobs ADD COLUMN version INTEGER DEFAULT 0")
         if "op_name" not in cols:
             c.execute("ALTER TABLE jobs ADD COLUMN op_name TEXT DEFAULT ''")
+        # debug 接口: kind 区分 eval/debug, debug_mode 记 plog/coredump/memcheck/run,
+        # debug_of 记复用源码的那个 eval job_id (旁路评分: kind='debug' 不计 version/不进聚合)
+        if "kind" not in cols:
+            c.execute("ALTER TABLE jobs ADD COLUMN kind TEXT DEFAULT 'eval'")
+        if "debug_mode" not in cols:
+            c.execute("ALTER TABLE jobs ADD COLUMN debug_mode TEXT DEFAULT ''")
+        if "debug_of" not in cols:
+            c.execute("ALTER TABLE jobs ADD COLUMN debug_of TEXT DEFAULT ''")
         # 给 group_id 加索引加速查 next version
         c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_group_id ON jobs(group_id)")
 
@@ -108,6 +119,12 @@ def _conn() -> sqlite3.Connection:
         c.commit()
         _LOCAL.conn = c
     return _LOCAL.conn
+
+
+_JOB_COLS = ("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
+             "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
+             "group_id", "version", "op_name", "kind", "debug_mode", "debug_of")
+_JOB_COLS_SQL = ", ".join(_JOB_COLS)
 
 
 def new_job(ops_count: int, device_id: int = 0, alias: str = "") -> str:
@@ -158,6 +175,29 @@ def new_job_with_group(
         raise
 
 
+def new_debug_job(
+    device_id: int, alias: str, op_name: str, debug_mode: str, debug_of: str = "",
+) -> str:
+    """Insert a queued debug job, return its id.
+
+    旁路评分: kind='debug', 不计 version (不调 new_job_with_group 的 version 递增),
+    不进 experiment 聚合 (list_aliases / jobs_by_aliases 已按 kind='eval' 过滤)。
+    debug_of: 复用源码的那个 eval job_id (独立上传时为 '')。
+    """
+    job_id = uuid.uuid4().hex[:12]
+    now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    c = _conn()
+    c.execute(
+        "INSERT INTO jobs (id, created_at, status, summary, ops_count, device_id, "
+        "alias, op_name, kind, debug_mode, debug_of) "
+        "VALUES (?, ?, 'queued', '', 1, ?, ?, ?, 'debug', ?, ?)",
+        (job_id, now, device_id, (alias or "").strip()[:80],
+         (op_name or "").strip()[:80], debug_mode, debug_of),
+    )
+    c.commit()
+    return job_id
+
+
 def update_status(job_id: str, status: str, summary: Optional[str] = None) -> None:
     c = _conn()
     if summary is None:
@@ -200,31 +240,21 @@ def update_progress(
 def get_job(job_id: str) -> Optional[dict]:
     c = _conn()
     row = c.execute(
-        "SELECT id, created_at, status, summary, ops_count, device_id, alias, phase, anti_hack_pass, anti_hack_fail, compile_done, compile_total, group_id, version, op_name FROM jobs WHERE id=?",
+        f"SELECT {_JOB_COLS_SQL} FROM jobs WHERE id=?",
         (job_id,),
     ).fetchone()
     if not row:
         return None
-    return dict(zip(("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
-     "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
-     "group_id", "version", "op_name"), row))
+    return dict(zip(_JOB_COLS, row))
 
 
 def list_jobs(limit: int = 200) -> list[dict]:
     c = _conn()
     rows = c.execute(
-        "SELECT id, created_at, status, summary, ops_count, device_id, alias, phase, anti_hack_pass, anti_hack_fail, compile_done, compile_total, group_id, version, op_name FROM jobs ORDER BY created_at DESC LIMIT ?",
+        f"SELECT {_JOB_COLS_SQL} FROM jobs ORDER BY created_at DESC LIMIT ?",
         (limit,),
     ).fetchall()
-    return [dict(zip(("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
-     "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
-     "group_id", "version", "op_name"), r)) for r in rows]
-
-
-_JOB_COLS = ("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
-             "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
-             "group_id", "version", "op_name")
-_JOB_COLS_SQL = ", ".join(_JOB_COLS)
+    return [dict(zip(_JOB_COLS, r)) for r in rows]
 
 
 def list_aliases() -> list[dict]:
@@ -232,7 +262,7 @@ def list_aliases() -> list[dict]:
     c = _conn()
     rows = c.execute(
         "SELECT alias, COUNT(*) AS n, MAX(created_at) AS last FROM jobs "
-        "WHERE alias IS NOT NULL AND alias != '' "
+        "WHERE alias IS NOT NULL AND alias != '' AND kind='eval' "
         "GROUP BY alias ORDER BY last DESC"
     ).fetchall()
     return [{"alias": r[0], "count": r[1], "last": r[2]} for r in rows]
@@ -247,7 +277,7 @@ def jobs_by_aliases(aliases: list[str]) -> list[dict]:
     placeholders = ", ".join("?" for _ in aliases)
     rows = c.execute(
         f"SELECT {_JOB_COLS_SQL} FROM jobs WHERE alias IN ({placeholders}) "
-        f"ORDER BY created_at DESC",
+        f"AND kind='eval' ORDER BY created_at DESC",
         aliases,
     ).fetchall()
     return [dict(zip(_JOB_COLS, r)) for r in rows]
@@ -262,7 +292,7 @@ def pop_queued() -> Optional[dict]:
     c.execute("BEGIN IMMEDIATE")
     try:
         row = c.execute(
-            "SELECT id, created_at, status, summary, ops_count, device_id, alias, phase, anti_hack_pass, anti_hack_fail, compile_done, compile_total, group_id, version, op_name FROM jobs "
+            f"SELECT {_JOB_COLS_SQL} FROM jobs "
             "WHERE status='queued' ORDER BY created_at LIMIT 1"
         ).fetchone()
         if not row:
@@ -271,9 +301,7 @@ def pop_queued() -> Optional[dict]:
         job_id = row[0]
         c.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
         c.commit()
-        return dict(zip(("id", "created_at", "status", "summary", "ops_count", "device_id", "alias",
-     "phase", "anti_hack_pass", "anti_hack_fail", "compile_done", "compile_total",
-     "group_id", "version", "op_name"), row))
+        return dict(zip(_JOB_COLS, row))
     except sqlite3.Error:
         c.rollback()
         raise

@@ -11,6 +11,7 @@ Routes:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -24,7 +25,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from . import anti_hack, db, experiment_report, report_render, worker
+from . import anti_hack, db, debug_runner, experiment_report, report_render, worker
 
 DATA_ROOT = Path(os.environ.get("CANN_EVAL_DATA", "/app/data"))
 DEFAULT_DEVICE_ID = int(os.environ.get("EVAL_NPU_DEVICE_ID", "0"))
@@ -594,6 +595,32 @@ agent 每轮:
 5. 生成 v_{{N+1}} → 重复
 {('每轮共享 group_id (= alias::op_name), version 自增 (v0/v1/v2/...). /jobs 历史按版本展开.' if is_agent else '')}
 
+## 上板 Debug (旁路, 不计分)
+
+拿到 fail verdict 后, 可触发真实上板诊断拿"病因"。debug **不计 version、不进实验聚合**。
+
+POST /api/v1/debug  (multipart/form-data)
+  - mode:      plog (卡死/挂起) | coredump (崩溃) | run (原样跑抓 stdout, 配合 PRINTF/DumpTensor) | memcheck (内存检测, 开发中)
+  - device_id: 0-15
+  - job_id:    复用某个已评测 job 的源码 (推荐, 不用重传); 该 job 多算子时再加 op=<算子名>
+  - 或 files:  独立上传 1 个 <op>.txt
+
+curl -s -X POST {PUBLIC_BASE_URL}/api/v1/debug \\
+    -F "mode=plog" -F "device_id=3" -F "job_id=<失败的job_id>"
+→ 202 {{ "debug_id": "...", "status_url": "...", "result_url": "..." }}
+
+轮询 GET /api/v1/debug/<debug_id> 到 status=done, 再 GET /api/v1/debug/<debug_id>/result:
+{{
+  "result": {{
+    "mode": "plog", "verdict": "hang|crash|memory_error|clean|inconclusive",
+    "summary": "<一句话病因>",
+    "findings": [{{ "type": "Buffer死锁", "kind": "deadlock", "hint": "检查 EnQue/DeQue 配对", "evidence": [...] }}],
+    "raw_log_url": "/download/<debug_id>/debug/<raw>.log"
+  }}
+}}
+
+verdict → 选 mode: timeout_fail→plog; runtime_fail/崩溃→coredump; accuracy_fail→run(插 DumpTensor 看数值)/memcheck。
+
 ## 常见错误
 
 - 400 "算子名不合法":     文件名要 ^[a-z][a-z0-9_]*$
@@ -664,6 +691,117 @@ def api_v1_op_log(job_id: str, op: str):
     if not target.is_file():
         raise HTTPException(404, f"log not found for op '{op}' in job '{job_id}'")
     return FileResponse(str(target), media_type="text/plain")
+
+
+@app.post("/api/v1/debug")
+async def api_v1_debug(
+    mode: str = Form(...),
+    device_id: int = Form(...),
+    job_id: str = Form(""),
+    op: str = Form(""),
+    alias: str = Form(""),
+    files: List[UploadFile] = File(default=[]),
+):
+    """触发上板 debug (旁路评分). 给 cc 多轮 agent 拿到 fail verdict 后调。
+
+    两种输入二选一:
+      - job_id: 复用某个已评测 job 的源码 (推荐, 闭环, 不用重传)
+      - files:  独立上传 1 个 <op>.txt
+    mode ∈ {plog, coredump, memcheck, run}. 异步: 返 202 {debug_id}, 之后轮询。
+    旁路: kind='debug', 不计 version、不进 experiment 聚合。
+    """
+    if mode not in debug_runner.VALID_MODES:
+        raise HTTPException(400, f"mode 必须是 {debug_runner.VALID_MODES} 之一, 收到 '{mode}'")
+    if device_id < 0 or device_id > 15:
+        raise HTTPException(400, f"device_id 必须在 0-15 之间, 收到 {device_id}")
+
+    # 取源码: job_id 复用 或 files 上传 → (op_name, content_bytes)
+    op_name = ""
+    content: bytes = b""
+    debug_of = ""
+    if job_id:
+        src_job = db.get_job(job_id)
+        if src_job is None:
+            raise HTTPException(404, f"复用的 job '{job_id}' 不存在")
+        up = DATA_ROOT / "jobs" / job_id / "uploads"
+        txts = sorted(up.glob("*.txt")) if up.is_dir() else []
+        if not txts:
+            raise HTTPException(400, f"job '{job_id}' 没有可复用的源码 (.txt)")
+        if op:
+            pick = [t for t in txts if t.stem == op]
+            if not pick:
+                raise HTTPException(400, f"job '{job_id}' 里没有算子 '{op}', 有: {[t.stem for t in txts]}")
+            chosen = pick[0]
+        elif len(txts) == 1:
+            chosen = txts[0]
+        else:
+            raise HTTPException(400, f"job '{job_id}' 有多个算子 {[t.stem for t in txts]}, 请用 op= 指定一个")
+        op_name = chosen.stem
+        content = chosen.read_bytes()
+        debug_of = job_id
+        if not alias:
+            alias = src_job.get("alias") or ""
+    elif files:
+        if len(files) != 1:
+            raise HTTPException(400, f"debug 每次只针对 1 个算子, 收到 {len(files)} 个文件")
+        f = files[0]
+        name = (f.filename or "").strip()
+        if not name.lower().endswith(".txt"):
+            raise HTTPException(400, f"'{name}' 不是 .txt")
+        op_name = os.path.basename(name)[:-4]
+        if not _OP_NAME_RE.match(op_name):
+            raise HTTPException(400, f"算子名 '{op_name}' 不合法 (要 ^[a-z][a-z0-9_]*$)")
+        content = await f.read()
+    else:
+        raise HTTPException(400, "必须提供 job_id (复用源码) 或 files (上传 1 个 .txt) 之一")
+
+    # 解析校验 (脏源码直接拒, 不浪费上板)
+    try:
+        anti_hack.parse_txt(content.decode("utf-8", errors="replace"), f"<{op_name}.txt>")
+    except ValueError as e:
+        raise HTTPException(400, f"算子 '{op_name}' 源码解析失败: {e}")
+
+    debug_id = db.new_debug_job(device_id=device_id, alias=alias, op_name=op_name,
+                                debug_mode=mode, debug_of=debug_of)
+    uploads = DATA_ROOT / "jobs" / debug_id / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    (uploads / f"{op_name}.txt").write_bytes(content)
+    log.info(f"[{debug_id}] (debug {mode}) queued op={op_name} on NPU {device_id}"
+             f"{f' (reuse {debug_of})' if debug_of else ''}")
+    return JSONResponse({
+        "debug_id": debug_id,
+        "status_url": f"/api/v1/debug/{debug_id}",
+        "result_url": f"/api/v1/debug/{debug_id}/result",
+        "mode": mode,
+        "op": op_name,
+        "device_id": device_id,
+        "debug_of": debug_of,
+    }, status_code=202)
+
+
+@app.get("/api/v1/debug/{debug_id}")
+def api_v1_debug_status(debug_id: str):
+    """轮询 debug job 状态 (status/phase)。"""
+    job = db.get_job(debug_id)
+    if job is None:
+        raise HTTPException(404, "debug job not found")
+    return JSONResponse(job)
+
+
+@app.get("/api/v1/debug/{debug_id}/result")
+def api_v1_debug_result(debug_id: str):
+    """取 debug 结构化结果 (debug_result.json)。未跑完返 409。"""
+    job = db.get_job(debug_id)
+    if job is None:
+        raise HTTPException(404, "debug job not found")
+    result_path = DATA_ROOT / "jobs" / debug_id / "debug_result.json"
+    if not result_path.is_file():
+        raise HTTPException(409, f"debug 尚未完成 (status={job.get('status')}, phase={job.get('phase')})")
+    try:
+        result = json.loads(result_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise HTTPException(500, f"debug_result.json 读取失败: {e}")
+    return JSONResponse({"job": job, "result": result})
 
 
 @app.get("/report/{job_id}", response_class=HTMLResponse)
