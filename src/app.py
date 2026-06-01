@@ -175,6 +175,43 @@ async def upload(
     return RedirectResponse(url=f"/jobs/{job_id}", status_code=303)
 
 
+@app.post("/api/v1/precheck")
+async def precheck(files: List[UploadFile] = File(...)):
+    """批量提交前预检 (不落盘/不入队): 复用与 /upload 完全相同的校验链
+    (.txt 后缀 → op 名合法 → 重名 → anti_hack.parse_txt 解析 → 混格式),
+    返回每个文件 ok/原因 + 是否混格式。给上传页前端在提交前精确剔除会报错的文件,
+    判定与最终 /upload 一致 (正则前端预筛抓不到语法错等问题, 这里能)。"""
+    results: list[dict] = []
+    ops_seen: dict[str, str] = {}
+    fmts: set[str] = set()
+    for f in files:
+        name = (f.filename or "").strip()
+        op = os.path.basename(name)[:-4] if name.lower().endswith(".txt") else name
+        entry = {"filename": name, "op": op, "ok": False, "fmt": None, "reason": None}
+        if not name.lower().endswith(".txt"):
+            entry["reason"] = f"'{name}' 不是 .txt 文件"
+        elif not _OP_NAME_RE.match(op):
+            entry["reason"] = f"算子名 '{op}' 不合法 (要 ^[a-z][a-z0-9_]*$)"
+        elif op in ops_seen:
+            entry["reason"] = f"算子名 '{op}' 重复 (已有 {ops_seen[op]})"
+        else:
+            ops_seen[op] = name
+            content = await f.read()
+            try:
+                _, fmt = anti_hack.parse_txt(content.decode("utf-8", errors="replace"), f"<{op}.txt>")
+                entry["ok"] = True
+                entry["fmt"] = fmt
+                fmts.add(fmt)
+            except ValueError as e:
+                entry["reason"] = f"解析失败: {e}"
+        results.append(entry)
+    return JSONResponse({
+        "results": results,
+        "formats": sorted(fmts),
+        "mixed_format": len(fmts) > 1,
+    })
+
+
 @app.get("/jobs", response_class=HTMLResponse)
 def jobs_list(request: Request):
     """Per-op view: 1 行 = 1 个 op 的结果. 多 op 一次提交 → 炸成 N 行共享 job 元信息.

@@ -201,6 +201,17 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
     }
   }
 
+  // 服务端预检: 复用后端 anti_hack.parse_txt, 与最终 /upload 同一判定 (能抓语法错等
+  // 正则看不出的问题)。成功返回 [{ok,fmt,reason}] (与 picked 同序), 失败抛错由调用方兜底。
+  async function precheckRemote(picked) {
+    const fd = new FormData();
+    picked.forEach(f => fd.append('files', f));
+    const res = await fetch('/api/v1/precheck', {method:'POST', body:fd});
+    if (!res.ok) throw new Error('precheck http ' + res.status);
+    const data = await res.json();
+    return data.results || [];
+  }
+
   let busy = false;
   async function onChange() {
     if (busy) return;
@@ -212,13 +223,28 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
       return;
     }
     busy = true;
-    const texts = await Promise.all(picked.map(readText));
+
     const kept = [], dropped = [], fmts = new Set();
-    picked.forEach((f, i) => {
-      const c = classify(f.name, texts[i]);
-      if (c.drop) dropped.push({name:f.name, reason:c.reason});
-      else { kept.push(f); fmts.add(c.fmt); }
-    });
+    let source = '';
+    try {
+      // 首选: 服务端预检 (权威, 与提交判定一致)。.raw.txt 仍在前端用更友好的原因先剔。
+      const results = await precheckRemote(picked);
+      picked.forEach((f, i) => {
+        if (/\.raw\.txt$/i.test(f.name)) { dropped.push({name:f.name, reason:'模型原始输出废稿 (.raw.txt), 非合法内核'}); return; }
+        const r = results[i] || {};
+        if (r.ok) { kept.push(f); if (r.fmt) fmts.add(r.fmt); }
+        else dropped.push({name:f.name, reason: r.reason || '解析失败'});
+      });
+    } catch (e) {
+      // 兜底: 服务端不可用时退回本地正则 (抓不到语法错, 仅粗筛)。
+      source = '（服务端预检不可用, 已退回本地粗筛）';
+      const texts = await Promise.all(picked.map(readText));
+      picked.forEach((f, i) => {
+        const c = classify(f.name, texts[i]);
+        if (c.drop) dropped.push({name:f.name, reason:c.reason});
+        else { kept.push(f); fmts.add(c.fmt); }
+      });
+    }
 
     let filterOk = true;
     try {
@@ -237,6 +263,7 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
       dropped.forEach(d => { h += '<li>' + esc(d.name) + ' — ' + esc(d.reason) + '</li>'; });
       h += '</ul></div>';
     }
+    if (source) h += '<div style="margin-top:4px;color:var(--ink-faint,#999)">' + esc(source) + '</div>';
     report.innerHTML = h;
     reportRow.style.display = '';
     refreshDeviceHint(kept.length);
