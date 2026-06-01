@@ -188,10 +188,15 @@ curl -s {{ self_url }}/api/v1/jobs/abc123def456/result
   function refreshDeviceHint(n) {
     if (!devInput || !hint) return;
     if (pool.length && n > 1) {
-      devInput.disabled = true;
+      // 注意: 用 readonly 而非 disabled —— disabled 的字段不会随表单提交,
+      // 会导致后端 device_id 缺失报 422; readonly 看着也是锁住的, 但值照样提交
+      // (多文件+卡池时后端忽略此值, 给个值无妨)。
+      devInput.readOnly = true;
+      devInput.style.opacity = '.5';
       hint.textContent = n + ' 文件 → 自动铺到卡池 [' + pool.join(',') + '] 并行, 此选项忽略';
     } else {
-      devInput.disabled = false;
+      devInput.readOnly = false;
+      devInput.style.opacity = '';
       hint.innerHTML = baseHint;
     }
   }
