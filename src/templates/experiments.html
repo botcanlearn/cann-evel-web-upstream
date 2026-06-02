@@ -62,17 +62,28 @@
     {# ---------------- 选择器 ---------------- #}
     <section class="card">
         <form method="get" action="/experiments">
-            <h3>选择实验 <small class="hint">({{ all_aliases|length }} 个)</small></h3>
+            <h3>选择实验 <small class="hint">(<span id="alias-shown">{{ all_aliases|length }}</span>/{{ all_aliases|length }} 个)</small></h3>
             {% if all_aliases %}
-            <div style="display:flex;flex-wrap:wrap;gap:var(--r2);margin:var(--r3) 0;">
+            {# 工具栏: 筛选框 + 隐藏单 job 实验开关 (纯前端, 不刷新) #}
+            <div style="display:flex;align-items:center;gap:var(--r4);margin:var(--r3) 0;flex-wrap:wrap;">
+                <input type="text" id="alias-filter" placeholder="筛选实验名…" autocomplete="off"
+                       style="flex:1;min-width:180px;padding:.4em .7em;border:1px solid var(--hairline-strong);border-radius:2px;background:var(--paper-card);color:var(--ink);font-family:var(--font-mono);font-size:.9em;">
+                <label style="display:inline-flex;align-items:center;gap:.45em;cursor:pointer;white-space:nowrap;font-size:.9em;">
+                    <input type="checkbox" id="hide-single" checked>
+                    <span>隐藏只有 1 个 job 的实验</span>
+                </label>
+            </div>
+            <div id="alias-list" style="display:flex;flex-wrap:wrap;gap:var(--r2);margin:var(--r3) 0;">
                 {% for a in all_aliases %}
-                <label style="display:inline-flex;align-items:center;gap:.5em;padding:.4em .8em;background:var(--paper-card);border:1px solid var(--hairline-strong);border-radius:2px;cursor:pointer;font-size:.92em;">
+                <label class="alias-chip" data-alias="{{ a.alias|lower }}" data-count="{{ a.count }}"
+                       style="display:inline-flex;align-items:center;gap:.5em;padding:.4em .8em;background:var(--paper-card);border:1px solid var(--hairline-strong);border-radius:2px;cursor:pointer;font-size:.92em;">
                     <input type="checkbox" name="alias" value="{{ a.alias }}" {{ "checked" if a.alias in selected else "" }}>
                     <span style="font-family:var(--font-mono);color:var(--ink);">{{ a.alias }}</span>
                     <small class="hint">{{ a.count }} job</small>
                 </label>
                 {% endfor %}
             </div>
+            <p class="hint" style="margin:.2em 0 0;font-size:.82em;">选中<strong>恰好 2 个</strong>实验时, 下方会出现两实验交集算子的左右对比。</p>
             <div style="display:flex;align-items:center;gap:var(--r4);margin-top:var(--r3);flex-wrap:wrap;">
                 <div style="display:inline-flex;gap:var(--r3);align-items:center;">
                     <span class="hint" style="font-family:var(--font-mono);text-transform:uppercase;font-size:.75rem;letter-spacing:.1em;">口径</span>
@@ -96,6 +107,115 @@
             {% endif %}
         </form>
     </section>
+
+    {# ---------------- 两实验对比 (恰好选 2 个时) ---------------- #}
+    {% if comparison %}
+    {% set cs = comparison.summary %}
+    {# 只标高分侧 (红底 ▲); 低分侧不标 #}
+    {% macro score_cell(val, hi) %}
+        <td style="text-align:right;font-family:var(--font-mono);font-weight:700;white-space:nowrap;
+                   {% if hi %}background:color-mix(in srgb, var(--fail) 16%, transparent);{% endif %}
+                   color:{{ 'var(--ink)' if val is not none else 'var(--ink-3)' }};">
+            {{ "%.2f"|format(val) if val is not none else "—" }}{% if hi %} <span style="color:var(--fail);">▲</span>{% endif %}
+        </td>
+    {% endmacro %}
+    {# case 列上下堆叠: 百分比一行、pass/total 一行, 右对齐保证两侧对齐 #}
+    {% macro case_cell(side) %}
+        <td style="text-align:right;vertical-align:middle;white-space:nowrap;">
+            {% if side.case_pct is not none %}
+            <div style="font-family:var(--font-mono);color:var(--ink);line-height:1.2;">{{ "%.0f%%"|format(side.case_pct) }}</div>
+            <div class="hint" style="font-size:.78em;line-height:1.2;">{{ side.case_pass }}/{{ side.case_total }}</div>
+            {% else %}<span class="hint">—</span>{% endif %}
+        </td>
+    {% endmacro %}
+    {% macro ver_cell(side) %}
+        <td style="text-align:right;font-family:var(--font-mono);">{% if side.version is not none %}v{{ side.version }}{% else %}<span class="hint">—</span>{% endif %}</td>
+    {% endmacro %}
+    <section>
+        <div style="display:flex;align-items:baseline;gap:var(--r3);margin:var(--r4) 0 var(--r2);flex-wrap:wrap;">
+            <h3 style="margin:0;">两实验对比</h3>
+            <span class="badge ok">每算子最优版本</span>
+            <span class="hint"><strong style="color:var(--ink);font-family:var(--font-mono);">{{ comparison.alias_a }}</strong> vs <strong style="color:var(--ink);font-family:var(--font-mono);">{{ comparison.alias_b }}</strong> · 公共算子 {{ cs.n_common }} 个</span>
+        </div>
+        {% if cs.n_common == 0 %}
+        <p class="hint">两个实验没有公共算子, 无法逐算子对比。</p>
+        {% else %}
+        {# 汇总: 平均分 / case 率 (仅基于公共算子) #}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--r3);margin-bottom:var(--r3);">
+            <div class="card" style="margin:0;padding:var(--r4);">
+                <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">平均得分 (公共 {{ cs.n_common }} 算子)</div>
+                <div style="font-family:var(--font-mono);font-size:1.4rem;font-weight:700;margin-top:.2em;line-height:1.3;">
+                    {{ "%.2f"|format(cs.a_avg) if cs.a_avg is not none else "—" }}
+                    <span class="hint" style="font-size:.7em;">vs</span>
+                    {{ "%.2f"|format(cs.b_avg) if cs.b_avg is not none else "—" }}
+                    {% if cs.avg_diff is not none %}<span style="font-size:.8em;color:{{ 'var(--fail)' if cs.avg_diff > 0 else ('var(--ok)' if cs.avg_diff < 0 else 'var(--ink-3)') }};">({{ "%+.2f"|format(cs.avg_diff) }})</span>{% endif %}
+                </div>
+                <div class="hint" style="font-size:.78em;margin-top:.2em;">{{ comparison.alias_a }} vs {{ comparison.alias_b }} (A−B)</div>
+            </div>
+            <div class="card" style="margin:0;padding:var(--r4);">
+                <div class="hint" style="font-family:var(--font-mono);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;">case 通过率 (公共算子)</div>
+                <div style="font-family:var(--font-mono);font-size:1.4rem;font-weight:700;margin-top:.2em;line-height:1.3;">
+                    {{ "%.1f%%"|format(cs.a_case_pct) if cs.a_case_pct is not none else "—" }}
+                    <span class="hint" style="font-size:.7em;">vs</span>
+                    {{ "%.1f%%"|format(cs.b_case_pct) if cs.b_case_pct is not none else "—" }}
+                </div>
+            </div>
+        </div>
+        <table class="jobs">
+            <thead>
+                <tr>
+                    <th rowspan="2" style="vertical-align:bottom;">算子</th>
+                    <th rowspan="2" style="vertical-align:bottom;">level</th>
+                    <th colspan="3" style="text-align:center;border-bottom:1px solid var(--hairline);">{{ comparison.alias_a }}</th>
+                    <th colspan="3" style="text-align:center;border-bottom:1px solid var(--hairline);">{{ comparison.alias_b }}</th>
+                    <th rowspan="2" style="text-align:right;vertical-align:bottom;">得分差<br><small class="hint">A−B</small></th>
+                </tr>
+                <tr>
+                    <th style="text-align:right;">得分</th><th style="text-align:right;">case</th><th style="text-align:right;">版本</th>
+                    <th style="text-align:right;">得分</th><th style="text-align:right;">case</th><th style="text-align:right;">版本</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for r in comparison.rows %}
+                {# 只高亮高分侧 #}
+                {% set a_hi = r.diff is not none and r.diff > 0.001 %}
+                {% set b_hi = r.diff is not none and r.diff < -0.001 %}
+                <tr>
+                    <td><code>{{ r.op_name }}</code></td>
+                    <td><span class="badge backend-mkb">{{ r.level }}</span></td>
+                    {{ score_cell(r.a.score, a_hi) }}{{ case_cell(r.a) }}{{ ver_cell(r.a) }}
+                    {{ score_cell(r.b.score, b_hi) }}{{ case_cell(r.b) }}{{ ver_cell(r.b) }}
+                    <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{% if r.diff is none %}var(--ink-3){% elif r.diff > 0.001 %}var(--fail){% elif r.diff < -0.001 %}var(--ok){% else %}var(--ink-3){% endif %};">
+                        {{ "%+.2f"|format(r.diff) if r.diff is not none else "—" }}
+                    </td>
+                </tr>
+            {% endfor %}
+                {# 底部: 平均得分行 (公共算子上) #}
+                <tr style="border-top:2px solid var(--hairline-strong);background:var(--paper-deep);font-weight:700;">
+                    <td><span style="font-family:var(--font-mono);font-weight:600;color:var(--ink-2);">平均得分</span></td>
+                    <td><small class="hint">公共 {{ cs.n_common }}</small></td>
+                    {{ score_cell(cs.a_avg, cs.avg_diff is not none and cs.avg_diff > 0.001) }}
+                    <td style="text-align:right;font-family:var(--font-mono);">{{ "%.0f%%"|format(cs.a_case_pct) if cs.a_case_pct is not none else "—" }}</td>
+                    <td></td>
+                    {{ score_cell(cs.b_avg, cs.avg_diff is not none and cs.avg_diff < -0.001) }}
+                    <td style="text-align:right;font-family:var(--font-mono);">{{ "%.0f%%"|format(cs.b_case_pct) if cs.b_case_pct is not none else "—" }}</td>
+                    <td></td>
+                    <td style="text-align:right;font-family:var(--font-mono);font-weight:700;color:{% if cs.avg_diff is none %}var(--ink-3){% elif cs.avg_diff > 0.001 %}var(--fail){% elif cs.avg_diff < -0.001 %}var(--ok){% else %}var(--ink-3){% endif %};">
+                        {{ "%+.2f"|format(cs.avg_diff) if cs.avg_diff is not none else "—" }}
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+        {% if cs.a_only or cs.b_only %}
+        <p class="hint" style="margin-top:var(--r2);font-size:.82em;">
+            未对比 (仅一方有): {{ comparison.alias_a }} 独有 {{ cs.a_only|length }} 个{% if cs.a_only %} ({{ cs.a_only|join(", ") }}){% endif %};
+            {{ comparison.alias_b }} 独有 {{ cs.b_only|length }} 个{% if cs.b_only %} ({{ cs.b_only|join(", ") }}){% endif %}。
+            对比口径固定「每算子最优版本」, 与上方口径无关。
+        </p>
+        {% endif %}
+        {% endif %}
+    </section>
+    {% endif %}
 
     {% if report %}
     {% set c = report.combined.overall %}
@@ -219,4 +339,34 @@
     <p class="hint" style="margin-top:var(--r4);">选中的实验没有可统计的结果 (可能还没跑完 / 没有 result.json)。</p>
     {% endif %}
 </section>
+
+<script>
+(function () {
+    var filter = document.getElementById('alias-filter');
+    var hide = document.getElementById('hide-single');
+    var list = document.getElementById('alias-list');
+    var shown = document.getElementById('alias-shown');
+    if (!list) return;
+    var chips = Array.prototype.slice.call(list.querySelectorAll('.alias-chip'));
+    function apply() {
+        var q = (filter && filter.value || '').trim().toLowerCase();
+        var hideSingle = hide && hide.checked;
+        var n = 0;
+        chips.forEach(function (chip) {
+            var cb = chip.querySelector('input[type=checkbox]');
+            var checked = cb && cb.checked;
+            var alias = chip.getAttribute('data-alias') || '';
+            var count = parseInt(chip.getAttribute('data-count') || '0', 10);
+            // 已勾选的永远可见 (别把用户的选择藏掉); 否则按筛选 + 单job开关
+            var visible = checked || ((!q || alias.indexOf(q) !== -1) && !(hideSingle && count <= 1));
+            chip.style.display = visible ? '' : 'none';
+            if (visible) n++;
+        });
+        if (shown) shown.textContent = n;
+    }
+    if (filter) filter.addEventListener('input', apply);
+    if (hide) hide.addEventListener('change', apply);
+    apply();
+})();
+</script>
 {% endblock %}

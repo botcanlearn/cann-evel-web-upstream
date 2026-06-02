@@ -285,10 +285,16 @@ def experiments_page(
         experiment_report.build_report(selected, mode, DATA_ROOT)
         if selected else None
     )
+    # 恰好选 2 个实验 → 额外给一份「交集算子左右对比」(固定 best 口径)
+    comparison = (
+        experiment_report.build_comparison(selected[0], selected[1], DATA_ROOT)
+        if len(selected) == 2 else None
+    )
     return templates.TemplateResponse(request, "experiments.html", {
         "all_aliases": all_aliases,
         "selected": selected,
         "report": report,
+        "comparison": comparison,
         "mode": mode,
     })
 

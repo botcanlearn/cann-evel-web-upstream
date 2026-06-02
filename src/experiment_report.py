@@ -223,6 +223,81 @@ def build_report(aliases: List[str], mode: str, data_root: Path) -> dict:
     }
 
 
+def _cmp_side(r: dict) -> dict:
+    """对比表里一侧 (一个实验的某算子最优版本) 的展示字段。"""
+    cp, ct = r.get("case_pass"), r.get("case_total")
+    case_pct = (cp / ct * 100) if (isinstance(cp, int) and isinstance(ct, int) and ct > 0) else None
+    score = r.get("score")
+    return {
+        "score": float(score) if isinstance(score, (int, float)) else None,
+        "case_pass": cp, "case_total": ct, "case_pct": case_pct,
+        "version": r.get("version"),
+        "verdict": r.get("verdict"),
+        "job_id": r.get("job_id"),
+    }
+
+
+def build_comparison(alias_a: str, alias_b: str, data_root: Path) -> dict:
+    """两实验「每算子最优版本」(best) 口径下, **交集算子**左右对比。
+
+    每个公共算子给两侧: 得分 / case 成功率 / 最优版本号; 并算 A−B 差值。
+    summary 给两侧在公共算子上的平均分 / case 率 + 差值 (apples-to-apples),
+    以及各自独有算子名 (a_only/b_only) 便于提示覆盖差异。
+
+    Returns:
+        {alias_a, alias_b, rows:[{op_name, level, a:{...}, b:{...}, diff}], summary:{...}}
+    """
+    jobs = db.jobs_by_aliases([alias_a, alias_b])
+    by_alias: Dict[str, List[dict]] = {alias_a: [], alias_b: []}
+    for j in jobs:
+        by_alias.setdefault(j.get("alias") or "", []).append(j)
+
+    def best_map(alias: str) -> Dict[str, dict]:
+        recs = _dedup_best(_collect_records(by_alias.get(alias, []), data_root))
+        return {r["op_name"]: r for r in recs}
+
+    A, B = best_map(alias_a), best_map(alias_b)
+    common = set(A) & set(B)
+
+    def _lvl_key(op: str) -> tuple:
+        lvl = A[op].get("level") or _NO_LEVEL
+        return (_LEVEL_ORDER.index(lvl) if lvl in _LEVEL_ORDER else 99, op)
+
+    rows: List[dict] = []
+    a_sum = b_sum = 0.0
+    a_n = b_n = 0
+    a_cp = a_ct = b_cp = b_ct = 0
+    for op in sorted(common, key=_lvl_key):
+        sa, sb = _cmp_side(A[op]), _cmp_side(B[op])
+        diff = (sa["score"] - sb["score"]) if (sa["score"] is not None and sb["score"] is not None) else None
+        if sa["score"] is not None:
+            a_sum += sa["score"]; a_n += 1
+        if sb["score"] is not None:
+            b_sum += sb["score"]; b_n += 1
+        if isinstance(sa["case_pass"], int) and isinstance(sa["case_total"], int) and sa["case_total"] > 0:
+            a_cp += sa["case_pass"]; a_ct += sa["case_total"]
+        if isinstance(sb["case_pass"], int) and isinstance(sb["case_total"], int) and sb["case_total"] > 0:
+            b_cp += sb["case_pass"]; b_ct += sb["case_total"]
+        rows.append({"op_name": op, "level": A[op].get("level") or _NO_LEVEL,
+                     "a": sa, "b": sb, "diff": diff})
+
+    a_avg = (a_sum / a_n) if a_n else None
+    b_avg = (b_sum / b_n) if b_n else None
+    return {
+        "alias_a": alias_a, "alias_b": alias_b,
+        "rows": rows,
+        "summary": {
+            "n_common": len(common),
+            "a_avg": a_avg, "b_avg": b_avg,
+            "avg_diff": (a_avg - b_avg) if (a_avg is not None and b_avg is not None) else None,
+            "a_case_pct": (a_cp / a_ct * 100) if a_ct else None,
+            "b_case_pct": (b_cp / b_ct * 100) if b_ct else None,
+            "a_only": sorted(set(A) - common),
+            "b_only": sorted(set(B) - common),
+        },
+    }
+
+
 def _safe_name(s: str) -> str:
     """把 alias / op 名里不适合做文件名的字符替换掉。"""
     out = "".join(c if (c.isalnum() or c in "._-") else "_" for c in (s or ""))
