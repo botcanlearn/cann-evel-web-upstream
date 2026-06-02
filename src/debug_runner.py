@@ -524,9 +524,24 @@ def _debug_memcheck(workspace: Path, reports_dir: Path, install_prefix: Path,
         kinds = "; ".join(dict.fromkeys(f["type"] for f in findings))
         summary = f"mssanitizer 检出 {len(findings)} 处内存异常 ({n_err} ERROR): {kinds}"
     else:
-        verdict = "clean"
-        summary = ("mssanitizer 跑完未报内存异常 (注意: torch 内存池管 GM, 无手动上报时 "
-                   "GM 越界可能漏检; 试 coredump/run 或在 kernel 内插 DumpTensor)")
+        # mssanitizer 没报内存块, 但 kernel 可能在跑的过程中触发了 device 端 aic /
+        # vector core exception (507035 等): EE9999 在日志里, 而 mssanitizer 的 memcheck
+        # 不 track 向量核硬件异常 → _parse_memcheck 抓不到。此时绝不能判 clean (会误导模型
+        # "内存干净, 去别处找")。与 _debug_coredump / _debug_run 一致: device 端异常归
+        # memory_error, 把异常行 surface 出来 (但 mssanitizer 给不出 kernel:行, 故提示转向)。
+        run_findings = _classify_output(out)
+        if run_findings:
+            findings = run_findings
+            verdict = "memory_error"
+            kinds = "; ".join(dict.fromkeys(f["type"] for f in findings))
+            summary = ("mssanitizer 未报内存块, 但运行中触发 device 端异常 "
+                       f"({kinds}) — 多为 kernel 非对齐/越界访问 (vector core / aicore "
+                       "exception 不在 sanitizer 内存插桩覆盖内, 故无 kernel:行); "
+                       "查 DataCopy/向量 op 的 32B 对齐与 GM offset, 或用 run 模式插 DumpTensor")
+        else:
+            verdict = "clean"
+            summary = ("mssanitizer 跑完未报内存异常 (注意: torch 内存池管 GM, 无手动上报时 "
+                       "GM 越界可能漏检; 试 coredump/run 或在 kernel 内插 DumpTensor)")
     ec = _error_context(out)
     return {"verdict": verdict, "summary": summary, "findings": findings,
             "error_context": ec, "timed_out": res["timed_out"]}
