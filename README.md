@@ -157,6 +157,22 @@ docker restart <container_name>
 
 只需做一次. 装好的包写在容器的 fs layer 里, `docker restart` 不会丢. **但 `docker rm` 后重新 `docker run` 需要再装一遍** (或先 `docker commit <container> <new-image-tag>` 把装好包的容器存成新 image, 之后 `docker run` 用这个新 tag).
 
+#### 首次启动: 装 gdb (debug coredump 模式需要)
+
+`/api/v1/debug` 的 **coredump 模式靠 gdb 在线接 SIGSEGV 打 backtrace** (本机
+`core_pattern=|systemd-coredump` 不落 core 文件, 必须用 live gdb)。base image 通常
+不带 gdb, 起容器后装一次 (没 gdb 时 coredump 会优雅退回 faulthandler, 但拿不到
+native 调用栈):
+
+```bash
+docker exec -it <container_name> sh -lc 'command -v gdb || yum install -y gdb; gdb --version | head -1'
+```
+
+同 web 依赖一样, `docker restart` 不丢, `docker rm` 重建要重装 (或 `docker commit`
+存进 image)。彻底持久化可在 Dockerfile 的 yum 段加 `gdb` (留作后续)。
+> 可选: mssanitizer (CANN 自带) 用于 Phase 2 memcheck; `CANN_DEBUG_PARSE_PLOG`
+> 指向 cannbot parse_plog.py 可增强 plog 解析 (只读借鉴)。
+
 #### 环境变量参考
 
 | 变量 | 默认 | 用途 |
