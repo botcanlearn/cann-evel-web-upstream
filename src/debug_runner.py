@@ -13,7 +13,9 @@ mode (对应 cannbot-skills ascendc-crash-debug 的 crash_workflow.md):
   - coredump : 崩溃 — gdb -batch 在线接 SIGSEGV 当场打 backtrace (绕开 systemd-coredump,
                本机 core_pattern 管道给它且容器内不落 core 文件, ulimit 无用)
   - run      : 原样跑抓全 stdout (给模型自己插 PRINTF/DumpTensor 看数值); rc<0 判崩溃
-  - memcheck : 内存错误 — Phase 2 (注入 sanitizer 重编译 + mssanitizer), 当前返 inconclusive
+  - memcheck : 内存错误 — 往 per-job CMakeLists 注入 -sanitizer -g 重编 +
+               mssanitizer --tool=memcheck 包住 eval 跑, 抓 kernel file:line 级非法读写/
+               非对齐/多核踩踏 (torch 内存池下 GM 越界可能漏检, 见 _debug_memcheck)
 
 复用资料 parse_plog.py: 若 env CANN_DEBUG_PARSE_PLOG 指向 cannbot 的脚本则调它拿原始
 报告 (只读借鉴, 不改原仓); 同时本模块自带轻量分类兜底。
@@ -386,6 +388,150 @@ def _debug_run(base_cmd: str, dbg_dir: Path, timeout: int) -> Dict:
             "findings": findings, "error_context": ec, "timed_out": res["timed_out"]}
 
 
+def _inject_sanitizer_flag(workspace: Path) -> bool:
+    """往 workspace 根 CMakeLists 的 KERNEL_COMPILE_FLAGS 注入 -sanitizer -g。
+
+    cann-bench kernel 由 bisheng 编, flag 唯一来源是根 CMakeLists 的
+    `set(KERNEL_COMPILE_FLAGS "--npu-arch=dav-2201 -xasc")` (per-op CMakeLists 只
+    register 源码)。workspace 是 example 的 per-job 副本, 改它不碰原仓。返回是否注入成功。
+    """
+    cml = workspace / "CMakeLists.txt"
+    if not cml.is_file():
+        return False
+    txt = cml.read_text(errors="replace")
+    m = re.search(r'set\(KERNEL_COMPILE_FLAGS\s+"([^"]*)"\)', txt)
+    if not m:
+        return False
+    if "-sanitizer" in m.group(1):
+        return True
+    new = txt[:m.start(1)] + m.group(1) + " -sanitizer -g" + txt[m.end(1):]
+    cml.write_text(new)
+    return True
+
+
+# mssanitizer 报告行 → 6 类异常 (对齐 mssanitizer_guide.md)
+_MEMCHECK_CLASSES = [
+    (re.compile(r"illegal (read|write)", re.I), "非法读写 (Illegal Read/Write)", "error",
+     "访问未分配内存: kernel GM/UB 越界, 检查 offset 与 size"),
+    (re.compile(r"misaligned", re.I), "非对齐访问 (Misaligned Access)", "error",
+     "DMA 地址未 32B 对齐, 检查 DataCopy 的地址/长度对齐"),
+    (re.compile(r"multi.?core overwrite|overwrite", re.I), "多核踩踏 (Multi-core Overwrite)", "warning",
+     "多核写重叠 GM 区, 检查各核 GM offset 划分"),
+    (re.compile(r"illegal free", re.I), "非法释放 (Illegal Free)", "error",
+     "释放未分配/已释放地址, 检查 Free 配对"),
+    (re.compile(r"memory leak|leak", re.I), "内存泄漏 (Memory Leak)", "error",
+     "GM 申请未释放, 检查 AscendCL 内存释放"),
+    (re.compile(r"unused memory", re.I), "分配未使用 (Unused Memory)", "warning",
+     "分配的内存从未访问"),
+]
+
+
+def _parse_memcheck(output: str) -> List[dict]:
+    """从 mssanitizer 输出抽 `====== ERROR/WARNING :` 块 → findings (含后续栈帧)。
+
+    按 (类型, 崩溃栈帧位置) 去重: 同一处 kernel 行的几十条同类报错折叠成一条 ×N,
+    避免 38 条 line:106 illegal read 刷屏 (cpk 端只取前 5 条会全是重复)。
+    """
+    lines = output.splitlines()
+    groups: Dict[tuple, dict] = {}
+    order: List[tuple] = []
+    for i, ln in enumerate(lines):
+        if "======" not in ln or not re.search(r"\b(ERROR|WARNING)\b", ln):
+            continue
+        head = ln.strip()
+        ev = [head]
+        for nxt in lines[i + 1:i + 8]:
+            s = nxt.strip()
+            if re.search(r"======\s*#\d+", s):
+                ev.append(s)
+            elif s.startswith("======") and re.search(r"\b(ERROR|WARNING)\b", s):
+                break
+        cls = next((c for c in _MEMCHECK_CLASSES if c[0].search(head)), None)
+        typ, sev, hint = (cls[1], cls[2], cls[3]) if cls else ("内存异常", "error", "")
+        loc = next((e for e in ev if "#0" in e), "")
+        # 位置签名: 取 csrc/ops/.../xxx.cpp:line (去掉 job 路径前缀, 跨运行也稳)
+        mloc = re.search(r"(csrc/ops/\S+?:\d+(?::\d+)?)", loc)
+        key = (typ, mloc.group(1) if mloc else _norm_sig(loc))
+        if key in groups:
+            groups[key]["n"] += 1
+        else:
+            groups[key] = {"n": 1, "type": typ, "kind": "memory_error",
+                           "severity": sev, "hint": hint, "evidence": ev[:6]}
+            order.append(key)
+    findings: List[dict] = []
+    for key in order:
+        g = groups[key]
+        f = {"type": g["type"] + (f" (×{g['n']})" if g["n"] > 1 else ""),
+             "kind": "memory_error", "severity": g["severity"],
+             "hint": g["hint"], "evidence": g["evidence"]}
+        findings.append(f)
+    return findings
+
+
+def _debug_memcheck(workspace: Path, reports_dir: Path, install_prefix: Path,
+                    dbg_dir: Path, device_id: int, timeout: int) -> Dict:
+    """内存错误: 注入 -sanitizer 重编 + mssanitizer --tool=memcheck 包住 eval 跑。
+
+    给模型精确到 kernel file:line 的非法读写/非对齐/多核踩踏等。注意 (mssanitizer_guide
+    §1): torch 用内存池管 GM, 无 SanitizerReportMalloc/Free 时 GM 越界可能测不准, 但
+    kernel 内非对齐/UB/L0 越界不依赖 malloc 跟踪, 仍可检出。
+    """
+    if not _inject_sanitizer_flag(workspace):
+        return {"verdict": "inconclusive",
+                "summary": "未能在 CMakeLists 注入 sanitizer flag (KERNEL_COMPILE_FLAGS 没找到)",
+                "findings": []}
+    src_dir = CANN_BENCH_REPO / "src"
+    cli = (
+        "python -m kernel_eval.cli eval "
+        f"--bench-name cann --source-dir {workspace} --task-dir tasks "
+        f"--device npu --device-id {device_id} --reports-dir {reports_dir} "
+        "--no-perf --no-subprocess-isolation"
+    )
+    cmd = (
+        f"source {CANN_SET_ENV} && "
+        f"export CANN_BENCH_INSTALL_PREFIX={install_prefix} && "
+        f"export PYTHONPATH={src_dir}:{install_prefix} && "
+        f"command -v mssanitizer >/dev/null 2>&1 || {{ echo '__NO_MSSANITIZER__'; exit 97; }} && "
+        # `--` 隔断: mssanitizer 用 GNU getopt 会扫全行, 不加 -- 会把 `python -m` 的
+        # -m 当成自己的选项报错 (invalid option -- 'm')。
+        f"cd {CANN_BENCH_REPO} && mssanitizer --tool=memcheck -- {cli}"
+    )
+    res = _run_cmd(cmd, timeout)
+    out = res["output"]
+    (dbg_dir / "memcheck_capture.log").write_text(out, errors="replace")
+
+    if "__NO_MSSANITIZER__" in out:
+        return {"verdict": "inconclusive", "findings": [],
+                "summary": "mssanitizer 不在 PATH (需装 MindStudio / 确认 CANN 自带), memcheck 不可用"}
+    # mssanitizer 自身参数/调用错误 (kernel 没跑) → 别误判 clean
+    if (("unrecognized command" in out or "invalid option" in out
+         or "Usage: mssanitizer" in out) and "评测完成" not in out):
+        tail = "\n".join(out.splitlines()[:15])
+        return {"verdict": "inconclusive", "findings": [],
+                "summary": "mssanitizer 调用失败 (参数/环境问题), kernel 未运行",
+                "error_context": tail}
+    # 注入 sanitizer 后编译失败 = 设计文档 §7.1 的未知数 1
+    if re.search(r"编译失败|compile_fail|build\.sh.*(失败|error)", out) and "评测完成" not in out:
+        tail = _error_context(out) or "\n".join(out.splitlines()[-40:])
+        return {"verdict": "inconclusive", "findings": [],
+                "summary": "注入 -sanitizer 后编译失败 (bisheng 可能不认该 flag, 见 error_context)",
+                "error_context": tail}
+
+    findings = _parse_memcheck(out)
+    n_err = sum(1 for f in findings if f["severity"] == "error")
+    if findings:
+        verdict = "memory_error"
+        kinds = "; ".join(dict.fromkeys(f["type"] for f in findings))
+        summary = f"mssanitizer 检出 {len(findings)} 处内存异常 ({n_err} ERROR): {kinds}"
+    else:
+        verdict = "clean"
+        summary = ("mssanitizer 跑完未报内存异常 (注意: torch 内存池管 GM, 无手动上报时 "
+                   "GM 越界可能漏检; 试 coredump/run 或在 kernel 内插 DumpTensor)")
+    ec = _error_context(out)
+    return {"verdict": verdict, "summary": summary, "findings": findings,
+            "error_context": ec, "timed_out": res["timed_out"]}
+
+
 # ---------------- 总入口 ---------------- #
 
 def run_debug(job_id: str, device_id: int, mode: str, timeout: int = 1800) -> Dict:
@@ -420,9 +566,6 @@ def run_debug(job_id: str, device_id: int, mode: str, timeout: int = 1800) -> Di
     if fmt != "cann_bench":
         return _finish({"verdict": "inconclusive",
                         "summary": f"{fmt} 格式的 debug 暂未支持 (Phase 1 仅 cann_bench)"})
-    if mode == "memcheck":
-        return _finish({"verdict": "inconclusive",
-                        "summary": "memcheck 待 Phase 2 上板 PoC (注入 sanitizer 重编译 + mssanitizer)"})
 
     t0 = time.time()
     workspace = prepare_job_workspace_cb(job_dir)
@@ -440,6 +583,8 @@ def run_debug(job_id: str, device_id: int, mode: str, timeout: int = 1800) -> Di
                             "summary": "本机无 gdb, coredump 模式不可用 — 改用 run 模式"})
         base_cmd = _cli_eval_cmd(workspace, reports_dir, install_prefix, device_id, gdb=True)
         result = _debug_coredump(base_cmd, dbg_dir, workspace, timeout)
+    elif mode == "memcheck":
+        result = _debug_memcheck(workspace, reports_dir, install_prefix, dbg_dir, device_id, timeout)
     else:  # run
         base_cmd = _cli_eval_cmd(workspace, reports_dir, install_prefix, device_id)
         result = _debug_run(base_cmd, dbg_dir, timeout)
@@ -450,7 +595,8 @@ def run_debug(job_id: str, device_id: int, mode: str, timeout: int = 1800) -> Di
     return _finish(result)
 
 
-_RAW_LOG = {"plog": "plog_capture.log", "coredump": "gdb_run.log", "run": "run_capture.log"}
+_RAW_LOG = {"plog": "plog_capture.log", "coredump": "gdb_run.log", "run": "run_capture.log",
+            "memcheck": "memcheck_capture.log"}
 
 
 def process_debug_job(job: dict, device_id: int) -> None:

@@ -1,6 +1,6 @@
 # 远端 Debug 接口设计方案
 
-> 状态:设计已定稿,待实现。本文档是 cann-evel-web 新增 debug 能力的权威设计,
+> 状态:Phase 1 + Phase 2 已实现并上板验证(2026-06-02)。本文档是 cann-evel-web debug 能力的权威设计,
 > 含架构、跨仓分工、数据契约、已敲定的运营约定、对现有评测的影响、风险与分阶段交付。
 
 ## 1. 目标与闭环
@@ -138,8 +138,15 @@ agent ──debug_kernel(job_id, mode)──▶ eval_client.debug_and_wait ─�
 
 - **Phase 1(低风险闭环)**:`plog` + `coredump` + `run` + `/api/v1/debug` 三接口 + worker 按 kind 分发 +
   db 列;cpk 侧 `--with-debug` + `--debug-iters` + `debug_kernel` 工具 + prompt 注入。复用现有 run,不碰 build。
-- **Phase 2(memcheck)**:先做 sanitizer build + mssanitizer 上板 PoC,通了再接进 `debug_runner`。
-  (因 accuracy_fail 场景很看重 memcheck,可视情况提前。)
+- **Phase 2(memcheck)✅ 已完成(2026-06-02 上板验证)**:`_debug_memcheck` 往 per-job
+  根 CMakeLists 的 `KERNEL_COMPILE_FLAGS` 注入 `-sanitizer -g` 重编 +
+  `mssanitizer --tool=memcheck -- python -m kernel_eval.cli eval --no-subprocess-isolation`,
+  grep `====== ERROR/WARNING:` + `#0` 帧 → 6 类 findings(按"类型+kernel 位置"去重)。
+  PoC 用 `92dd44f153f1`(mla_prolog aicore exception)验证:精确定位到
+  `mla_prolog_kernel.cpp:106:5` 的 illegal read。
+  - 关键点:① mssanitizer 用 GNU getopt,必须 `--` 隔断否则吞 `python -m` 的 `-m`;
+    ② bisheng 接受 `-sanitizer`,带 `-g` 才有 file:line;③ torch 内存池下 GM 越界理论上
+    可能漏检(无 SanitizerReportMalloc/Free),但 kernel 内非法读/非对齐仍可检出。
 - **Phase 3(打磨)**:产物 core 即删 / TTL;按测试反馈调 `--debug-iters`、mode 优先级。
 - **(未来)`profile` mode**:碰 perf 那 50 分,基于 msprof,不在本方案范围。
 
