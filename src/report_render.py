@@ -116,13 +116,17 @@ def render_context(job_id: str, result: Dict, job_archive: Path) -> Dict:
             rel = f"artifacts/reports/{jsons[0].name}"
             eval_json_url = f"/download/{job_id}/{rel}"
 
-    # crash excerpt if eval aborted — mkb backend now returns merged `output`,
-    # cann_bench backend still returns `stdout`
+    # crash excerpt if eval aborted/build aborted — mkb backend returns merged
+    # `output`; cann_bench returns stdout + stderr 分开。真正的崩溃原因 (如 torch
+    # schema 解析 abort: "invalid numeric default value" / "terminate called") 往往
+    # 只在 stderr 里, 必须并进来, 否则前端 excerpt 看不到根因。
     crash_excerpt = None
-    if any(o["verdict"] == "eval_aborted" for o in decorated):
-        stream = eval_meta.get("output") or eval_meta.get("stdout") or ""
+    if any(o["verdict"] in ("eval_aborted", "build_aborted") for o in decorated):
+        out = eval_meta.get("output") or eval_meta.get("stdout") or ""
+        err = eval_meta.get("stderr") or ""
+        stream = out + (f"\n--- stderr ---\n{err}" if err.strip() else "")
         lines = stream.rstrip().splitlines()
-        crash_excerpt = "\n".join(lines[-30:])
+        crash_excerpt = "\n".join(lines[-40:])
 
     passed_n = sum(1 for o in decorated if o["verdict"] == "passed")
     anti_hack_fail_n = sum(1 for o in decorated if o["verdict"] == "anti_hack_fail")

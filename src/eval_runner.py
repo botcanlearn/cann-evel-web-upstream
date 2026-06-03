@@ -360,6 +360,26 @@ def _read_compile_logs(archive: Path) -> str:
     return "\n".join(parts)
 
 
+def _first_error_line(text: str, max_len: int = 200) -> str:
+    """从崩溃输出里挑一行最像"真错"的 (torch abort / schema 解析错 / 异常等), 给 summary 用。
+
+    评测进程整体 abort (core dumped) 时没有结构化 case, root_cause 也可能没规则命中;
+    此时退回这里, 优先取含 invalid/error/terminate/what()/exception 等关键词的行, 否则末非空行。
+    """
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    keys = ("invalid", "error", "terminate called", "what()", "exception",
+            "abort", "runtimeerror", "failed", "未")
+    for ln in lines:
+        low = ln.lower()
+        if any(k in low for k in keys) and not ln.startswith(("~", "^", "<---")):
+            return ln[:max_len]
+    return lines[-1][:max_len]
+
+
 def _format_failed_cases(raw: Dict, fallback_text: str = "",
                          max_cases: int = 20, max_total_chars: int = 6000) -> str:
     """列出该 op 所有 status==failed 的 case (case_id + error_msg 压成一行)。
@@ -824,15 +844,20 @@ def _eval_cann_bench(
                            "root_cause": root, "first_error": first_err,
                            "case_pass": 0, "case_total": 0})
         elif op_name in csrc_dirs:
-            # 编译过但报告里没此 op — 看 subprocess stdout 抓真错
+            # 编译过但报告里没此 op — 整个评测进程在汇总 case 前就挂了 (典型: 注册算子时
+            # torch schema 解析 abort / core dumped)。真错往往只在 stderr, 必须并进来一起
+            # 抓根因, 否则 summary 退成 "compiled but no eval result" 这种空话, 前端看不到原因。
             stdout_text = eval_result.get("stdout", "") or ""
-            root, first_err = rc.extract_root_cause(stdout_text)
-            hint = first_err or "compiled but no eval result"
+            stderr_text = eval_result.get("stderr", "") or ""
+            combined = stdout_text + (f"\n--- stderr ---\n{stderr_text}" if stderr_text.strip() else "")
+            root, first_err = rc.extract_root_cause(combined)
+            # 兜底: 抓不到结构化根因时, 用 stderr/stdout 里最像"真错"的一行, 而不是空话
+            hint = first_err or _first_error_line(stderr_text or stdout_text) or "compiled but no eval result"
             # 区分 verdict: 命中 "环境/依赖缺失" 是 build 没起 (整个工程挂);
             # 命中 RuntimeError/连锁错误 是 runtime; 其它仍是 eval_aborted
             if root == "环境/依赖缺失":
                 verdict = "build_aborted"
-            elif root in ("其他低频错误", "连锁错误过多") and "runtime" in stdout_text.lower():
+            elif root in ("其他低频错误", "连锁错误过多") and "runtime" in combined.lower():
                 verdict = "runtime_fail"
             else:
                 verdict = "eval_aborted"
