@@ -748,6 +748,9 @@ def _eval_cann_bench(
 
     op_reports = parse_eval_reports_cb(archive)
     compile_errors_log = parse_compile_errors_cb(archive)
+    # 全量编译日志 (_compile_logs/compile_round_*.log) — build.sh 整体失败、cann-bench
+    # 没归因到具体 op 时, 真编译错只在这里 (不在 stdout/stderr), per-op 分支要用它兜底。
+    full_compile_log = _read_compile_logs(archive)
     csrc_dirs = {p.name for p in (archive / "csrc_ops").iterdir() if p.is_dir()} \
         if (archive / "csrc_ops").is_dir() else set()
     quarantine_dirs = {p.name for p in (archive / "_quarantine").iterdir() if p.is_dir()} \
@@ -850,17 +853,31 @@ def _eval_cann_bench(
             stdout_text = eval_result.get("stdout", "") or ""
             stderr_text = eval_result.get("stderr", "") or ""
             combined = stdout_text + (f"\n--- stderr ---\n{stderr_text}" if stderr_text.strip() else "")
-            root, first_err = rc.extract_root_cause(combined)
-            # 兜底: 抓不到结构化根因时, 用 stderr/stdout 里最像"真错"的一行, 而不是空话
-            hint = first_err or _first_error_line(stderr_text or stdout_text) or "compiled but no eval result"
-            # 区分 verdict: 命中 "环境/依赖缺失" 是 build 没起 (整个工程挂);
-            # 命中 RuntimeError/连锁错误 是 runtime; 其它仍是 eval_aborted
-            if root == "环境/依赖缺失":
+            # build.sh 整轮编译失败、cann-bench 没归因到具体 op (抛 RuntimeError "build.sh 失败
+            # / 无法定位失败算子")。真编译错在 _compile_logs, 不在 stderr —— 必须从编译日志取根因,
+            # 否则会被 stderr 里的 "RuntimeError" 误判成 runtime_fail、且 summary 只剩 traceback。
+            build_failed = (
+                any(m in combined for m in ("build.sh 失败", "编译失败", "无法定位失败算子",
+                                            "compile_round_", "build.sh failed"))
+                or "error:" in (full_compile_log or "").lower()
+            )
+            if build_failed:
                 verdict = "build_aborted"
-            elif root in ("其他低频错误", "连锁错误过多") and "runtime" in combined.lower():
-                verdict = "runtime_fail"
+                # 真错在编译日志: 用它抓 root_cause + summary, 而非 RuntimeError traceback
+                root, first_err = rc.extract_root_cause(full_compile_log or combined)
+                hint = (first_err or _first_error_line(full_compile_log)
+                        or _first_error_line(stderr_text) or "build.sh 编译失败 (见编译日志)")
             else:
-                verdict = "eval_aborted"
+                root, first_err = rc.extract_root_cause(combined)
+                # 兜底: 抓不到结构化根因时, 用 stderr/stdout 里最像"真错"的一行, 而不是空话
+                hint = first_err or _first_error_line(stderr_text or stdout_text) or "compiled but no eval result"
+                # 命中 "环境/依赖缺失" 是 build 没起 (整个工程挂); 命中 runtime 是 runtime; 其它 eval_aborted
+                if root == "环境/依赖缺失":
+                    verdict = "build_aborted"
+                elif root in ("其他低频错误", "连锁错误过多") and "runtime" in combined.lower():
+                    verdict = "runtime_fail"
+                else:
+                    verdict = "eval_aborted"
             per_op.append({**common, "verdict": verdict,
                            "summary": hint,
                            "root_cause": root, "first_error": first_err,
@@ -872,7 +889,7 @@ def _eval_cann_bench(
 
     # 给每个 op 附加 score / pass_rate (cann-bench 报告里有) + error_context
     # (完整日志里所有含 error 的行 ±10 行). 给 agent 上板反馈更详细。
-    full_compile_log = _read_compile_logs(archive)
+    # full_compile_log 已在循环前读取 (build-abort 分支也用到)。
     eval_stdout_text = eval_result.get("stdout", "") or ""
     for o in per_op:
         raw = o.get("raw") or {}

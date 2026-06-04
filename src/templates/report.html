@@ -79,6 +79,11 @@
             <p class="hint">>> 标行为出错位置 (来自 _quarantine 拷贝):</p>
             <pre class="excerpt">{{ op.context }}</pre>
             {% endif %}
+            {% if op.error_context %}
+            <h4>错误日志摘录</h4>
+            <p class="hint">编译 / 运行日志里含 error 的行 ±10（build 整体失败时即编译日志真错）:</p>
+            <pre class="excerpt" style="max-height:28em;overflow:auto;white-space:pre;tab-size:2;">{{ op.error_context }}</pre>
+            {% endif %}
             {# 评测指标 — 按 backend 分块 #}
             {% if op.backend == "cann_bench" %}
             <h4>评测指标 <small class="hint">cann-bench</small></h4>
