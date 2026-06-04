@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,24 @@ def _op_from_src_path(src_path: str) -> str:
     return base
 
 
+# torch schema: `m.def("<func_name>(...args...) -> ...")` —— 库名固定 cann_bench,
+# 算子名在 m.def 内。允许 def 后到首个 " 之间有空白/换行。
+_MDEF_RE = re.compile(r'm\s*\.\s*def\s*\(\s*"\s*([A-Za-z_]\w*)\s*\(')
+
+
+def func_name_from_plugin(plugin_src: str) -> str | None:
+    """从 plugin 的 torch schema 抽 schema 函数名, 抽不到返回 None。
+
+    这是 proto.yaml schema 被模型逐字抄进 `m.def(...)` 的那条, 也是 cann-bench
+    注册 / 匹配算子的权威名字。**它是落盘目录、文件名、自动生成 cmake 的唯一命名
+    来源** —— 不要再用 `.txt` 文件名 (slug), 否则 slug (如 `argmax`) 与 schema 名
+    (如 `arg_max`) 一旦劈叉, 模型按 schema 名写的 CMakeLists 就找不到按 slug 落盘
+    的源文件 (CMake configure fail)。仅适用于 cann_bench 格式 (plugin_src 存在)。
+    """
+    m = _MDEF_RE.search(plugin_src or "")
+    return m.group(1) if m else None
+
+
 def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], str]:
     """Exec 一段 .txt, 自动识别格式, 返回 (parts_dict, format_tag).
 
@@ -80,7 +99,9 @@ def parse_txt(content: str, src_path: str = "<txt>") -> Tuple[Dict[str, str], st
             from . import template_gen
         except ImportError:  # 平铺导入 (测试/脚本) 兜底
             import template_gen
-        op = _op_from_src_path(src_path)
+        # 命名唯一来源 = schema func_name (m.def), 而非 .txt slug —— 保证自动生成的
+        # cmake 引用的文件名和后续落盘的文件名一致。抽不到才回退 slug。
+        op = func_name_from_plugin(ns["plugin_src"]) or _op_from_src_path(src_path)
         try:
             parts = template_gen.complete_4string(op, ns["kernel_src"], ns["plugin_src"])
         except template_gen.TemplateGenError as e:

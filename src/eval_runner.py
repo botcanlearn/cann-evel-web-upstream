@@ -656,6 +656,12 @@ def evaluate_submission(
         except ValueError as e:
             parsed.append((op_name, {}, "unknown", [], str(e)))
             continue
+        # 命名唯一来源 = schema func_name (plugin 的 m.def), 而非 .txt 文件名 (slug)。
+        # 目录/文件名都按它落盘, 与模型 (4-string) 或自动生成 (2-string) 的 CMakeLists
+        # 引用名对齐, 也与 cann-bench result.json 的算子键 (schema 名) 对齐。抽不到回退
+        # slug。详见 anti_hack.func_name_from_plugin。
+        if fmt == "cann_bench":
+            op_name = anti_hack.func_name_from_plugin(parts.get("plugin_src", "")) or op_name
         # 不在这里 validate; backend 自己根据 fmt 跑对应规则
         parsed.append((op_name, parts, fmt, [], None))
 

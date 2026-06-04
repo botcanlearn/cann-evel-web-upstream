@@ -582,6 +582,10 @@ def run_debug(job_id: str, device_id: int, mode: str, timeout: int = 1800) -> Di
         return _finish({"verdict": "inconclusive",
                         "summary": f"{fmt} 格式的 debug 暂未支持 (Phase 1 仅 cann_bench)"})
 
+    # 命名唯一来源 = schema func_name (m.def), 与 eval 路径一致, 避免 .txt slug 与
+    # schema 名劈叉导致 CMake 找不到源。详见 anti_hack.func_name_from_plugin。
+    op_name = anti_hack.func_name_from_plugin(parts.get("plugin_src", "")) or op_name
+
     t0 = time.time()
     workspace = prepare_job_workspace_cb(job_dir)
     assemble_cb(workspace, op_name, parts)
